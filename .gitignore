@@ -4,7 +4,9 @@
 # Keep only source code and lightweight project files in Git.
 !.gitignore
 !requirement.txt
-!app_鲜冻品占比.py
+!requirements.txt
+!app.py
+!app_*.py
 !tests/
 !tests/*.py
 !scripts/
