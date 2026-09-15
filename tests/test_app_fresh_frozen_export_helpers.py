@@ -927,6 +927,46 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertEqual(result["半成品修形人工成本"], 5.0)
         self.assertEqual(result["半成品总成本"], 11.0)
 
+    def test_audit_keeps_workbook_total_split_over_parsed_rebuild(self):
+        current = {
+            "产品族": "带骨翅根",
+            "修行后原料": "39001154",
+            "使用半成品规格": "鸡翅根/50-65g/自修形",
+            "行类型": "8月实际单价",
+            "半成品入库量": 202.326,
+        }
+        rebuilt = {
+            **current,
+            "行类型": "对半成品成本的影响",
+            "影响口径": "总成本",
+            "修形前原料综合耗用单价": -216.1107011324,
+            "修形利用率": 3.3478237731,
+            "损耗率": 80.3572819724,
+            "半成品修形人工成本": 4.9319010052,
+            "半成品总成本": -127.4736943817,
+        }
+        workbook_total = {
+            **rebuilt,
+            "修形利用率": 31.4728724635,
+            "损耗率": 52.2322332821,
+        }
+        record = {
+            "plant": "BB2",
+            "month_tsc_rows": [current, rebuilt],
+            "q_tsc_rows": [],
+            "month_part_rows": [],
+            "q_part_rows": [],
+            "allowed_mats": {"39001154"},
+            "q_label": "Q4",
+            "month_total_impact_map": {"39001154": workbook_total},
+        }
+
+        audit = APP.build_audit_detail([record], "8", "Q4", "其他")
+
+        row = audit.iloc[0]
+        self.assertAlmostEqual(row["修形利用率影响"], 31.4728724635)
+        self.assertAlmostEqual(row["损耗率影响"], 52.2322332821)
+
     def test_zero_special_total_is_rebuilt_using_material_subtype(self):
         current = {
             "产品族": "德克士鸡块",
