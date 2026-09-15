@@ -18,6 +18,103 @@ SPEC.loader.exec_module(APP)
 
 
 class FreshFrozenExportHelperTests(unittest.TestCase):
+    def _factory_material_workbook(self, *, include_exact_summary=True, invalid_cell=None):
+        buf = io.BytesIO()
+        wb = Workbook()
+        factory_ws = wb.active
+        factory_ws.title = "BB09汇总"
+        for coord, value in {
+            "C21": 999.0,
+            "D21": 999.0,
+            "E21": 999.0,
+            "I21": 999.0,
+            "J21": 999.0,
+        }.items():
+            factory_ws[coord] = value
+        if include_exact_summary:
+            ws = wb.create_sheet("汇总")
+            for coord, value in {
+                "C21": 146.3898490478373,
+                "D21": -354.42436693905614,
+                "E21": 13.012492552013335,
+                "I21": 279.9600030468097,
+                "J21": -150.7819150511952,
+            }.items():
+                ws[coord] = value
+            if invalid_cell:
+                ws[invalid_cell] = None
+        wb.save(buf)
+        buf.seek(0)
+        return buf
+
+    def test_factory_material_profile_uses_exact_summary_sheet_and_new_cells(self):
+        profile = APP._load_factory_material_comparison_profile(self._factory_material_workbook())
+
+        self.assertEqual(profile["sheet_name"], "汇总")
+        self.assertAlmostEqual(profile["raw_quantity_impact"], 146.3898490478373)
+        self.assertAlmostEqual(profile["palm_quantity_impact"], -354.42436693905614)
+        self.assertAlmostEqual(profile["non_palm_quantity_impact"], 13.012492552013335)
+        self.assertAlmostEqual(profile["palm_purchase_performance"], 279.9600030468097)
+        self.assertAlmostEqual(profile["non_palm_purchase_performance"], -150.7819150511952)
+
+    def test_factory_material_profile_requires_exact_summary_sheet(self):
+        with self.assertRaisesRegex(ValueError, "名称完全等于.*汇总"):
+            APP._load_factory_material_comparison_profile(
+                self._factory_material_workbook(include_exact_summary=False)
+            )
+
+    def test_factory_material_profile_rejects_missing_required_value(self):
+        with self.assertRaisesRegex(ValueError, "汇总!D21"):
+            APP._load_factory_material_comparison_profile(
+                self._factory_material_workbook(invalid_cell="D21")
+            )
+
+    def test_sheet1_matches_latest_twelve_row_layout(self):
+        def summary(purchase, utilization, loss, labor, market):
+            return pd.DataFrame(
+                [
+                    {
+                        "工厂": "合计",
+                        "扣除行情后采购绩效": purchase,
+                        "修形利用率影响": utilization,
+                        "损耗率影响": loss,
+                        "修形人工成本影响": labor,
+                        "行情影响": market,
+                    }
+                ]
+            )
+
+        profile = APP._load_factory_material_comparison_profile(self._factory_material_workbook())
+        overview = APP.build_overview_sheet_df(
+            [
+                ("腿肉", summary(10, 20, 30, 40, 7)),
+                ("胸肉", summary(-2, 3, 4, 5, 11)),
+                ("其他原料", summary(1, 2, 3, 4, 13)),
+            ],
+            factory_material_profile=profile,
+        )
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Sheet1"
+
+        APP._fill_overview_sheet(ws, overview, "6", "Q4", "Q4")
+
+        self.assertEqual(ws["A1"].value, "系统成本的综合影响（6月VS25年Q4）")
+        self.assertEqual(ws["I1"].value, "正数是增加，负数是节约")
+        self.assertEqual(str(next(iter(ws.merged_cells.ranges))), "A1:F1")
+        self.assertEqual([ws[f"A{row}"].value for row in range(3, 6)], ["腿肉", "胸肉", "其他原料"])
+        self.assertEqual([ws[f"A{row}"].value for row in range(8, 11)], ["原料", "棕榈油", "辅料（不含棕榈）"])
+        self.assertAlmostEqual(ws["C8"].value, 146.3898490478373)
+        self.assertAlmostEqual(ws["B9"].value, 279.9600030468097)
+        self.assertAlmostEqual(ws["C9"].value, -354.42436693905614)
+        self.assertAlmostEqual(ws["B10"].value, -150.7819150511952)
+        self.assertAlmostEqual(ws["C10"].value, 13.012492552013335)
+        self.assertAlmostEqual(ws["F11"].value, -65.84393739159195)
+        self.assertAlmostEqual(ws["F12"].value, 54.156062656409006)
+        self.assertEqual(ws["G3"].value, 7)
+        self.assertEqual(ws["G4"].value, 11)
+        self.assertEqual(ws["H4"].value, 26)
+
     def _market_source_workbook(self, sheet_name: str, total_impact: float):
         buf = io.BytesIO()
         wb = Workbook()
@@ -78,6 +175,251 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         market_map = APP._extract_kind_market_impact_map("\u5176\u4ed6", month_source, q_source)
 
         self.assertEqual(market_map["39000181"]["market_total_impact"], 99.0)
+
+    def test_special_market_map_uses_exact_month_sheet(self):
+        month_source = self._market_source_workbook("\u7279\u6b8a\u884c\u60c5-\u8f83\u5b63\u5ea6", 12.0)
+        q_source = self._market_source_workbook("\u7279\u6b8a\u884c\u60c5-\u8f83\u5b63\u5ea6", 99.0)
+
+        market_map = APP._extract_kind_market_impact_map("\u7279\u6b8a", month_source, q_source)
+
+        self.assertEqual(market_map["39000181"]["market_total_impact"], 12.0)
+
+    def test_special_uses_precomputed_market_total_and_keeps_zero_q_quantity(self):
+        current = {
+            "\u4ea7\u54c1\u65cf": "\u4e1c\u65b9\u7504\u9009\u9e21\u6392",
+            "\u4fee\u884c\u540e\u539f\u6599": "39001131",
+            "\u4f7f\u7528\u534a\u6210\u54c1\u89c4\u683c": "spec",
+            "\u884c\u7c7b\u578b": "6\u6708\u5b9e\u9645\u5355\u4ef7",
+            "\u5f71\u54cd\u53e3\u5f84": "",
+            "\u534a\u6210\u54c1\u5165\u5e93\u91cf": 10.0,
+        }
+        total = {
+            **current,
+            "\u884c\u7c7b\u578b": "\u5bf9\u534a\u6210\u54c1\u6210\u672c\u7684\u5f71\u54cd",
+            "\u5f71\u54cd\u53e3\u5f84": "\u603b\u6210\u672c",
+            "\u4fee\u5f62\u524d\u539f\u6599\u7efc\u5408\u8017\u7528\u5355\u4ef7": 50.0,
+            "\u4fee\u5f62\u5229\u7528\u7387": 2.0,
+            "\u635f\u8017\u7387": -1.0,
+            "\u534a\u6210\u54c1\u4fee\u5f62\u4eba\u5de5\u6210\u672c": 3.0,
+            "\u534a\u6210\u54c1\u603b\u6210\u672c": 54.0,
+        }
+        records = [
+            {
+                "plant": "BB2",
+                "month_tsc_rows": [current, total],
+                "q_tsc_rows": [],
+                "month_part_rows": [{"修行后原料": "39001131"}],
+                "q_part_rows": [],
+                "allowed_mats": None,
+                "q_label": "Q4",
+                "market_impact_map": {
+                    "39001131": {"market_unit_impact": 99.0, "market_total_impact": 12.0}
+                },
+                "fallback_actual_map": {},
+                "product_family_map": {"39001131": "\u4e1c\u65b9\u7504\u9009\u9e21\u6392"},
+            }
+        ]
+
+        self.assertTrue(APP._is_complete_special_record(records[0], "Q4"))
+        audit = APP.build_audit_detail(records, "6", "Q4", "\u7279\u6b8a")
+
+        self.assertEqual(audit.iloc[0]["Q4\u6708\u5747\u4ea7\u91cf"], 0.0)
+        self.assertEqual(audit.iloc[0]["\u884c\u60c5\u5f71\u54cd"], 12.0)
+        self.assertEqual(audit.iloc[0]["\u7efc\u5408\u5f71\u54cd"], 42.0)
+
+    def test_special_summary_groups_by_product_family(self):
+        audit = pd.DataFrame(
+            [
+                {
+                    "\u5de5\u5382": "BB2",
+                    "\u4fee\u884c\u540e\u539f\u6599": "39001131",
+                    "\u4ea7\u54c1\u65cf": "\u4e1c\u65b9\u7504\u9009\u9e21\u6392",
+                    "\u662f\u5426\u7eb3\u5165\u7efc\u5408\u5f71\u54cd": "\u662f",
+                    "\u539f\u6599\u91c7\u8d2d\u5355\u4ef7\u5f71\u54cd": 100.0,
+                    "\u884c\u60c5\u5dee\u5f02": 80.0,
+                    "\u6263\u9664\u884c\u60c5\u540e\u91c7\u8d2d\u7ee9\u6548": 20.0,
+                    "\u4fee\u5f62\u5229\u7528\u7387\u5f71\u54cd": 2.0,
+                    "\u635f\u8017\u7387\u5f71\u54cd": -1.0,
+                    "\u4fee\u5f62\u4eba\u5de5\u6210\u672c\u5f71\u54cd": 3.0,
+                    "\u7efc\u5408\u5f71\u54cd": 24.0,
+                    "6\u6708\u4ea7\u91cf": 10.0,
+                    "Q4\u6708\u5747\u4ea7\u91cf": 0.0,
+                },
+                {
+                    "\u5de5\u5382": "TJ",
+                    "\u4fee\u884c\u540e\u539f\u6599": "39000400",
+                    "\u4ea7\u54c1\u65cf": "\u5fb7\u514b\u58eb\u9e21\u5757",
+                    "\u662f\u5426\u7eb3\u5165\u7efc\u5408\u5f71\u54cd": "\u662f",
+                    "\u539f\u6599\u91c7\u8d2d\u5355\u4ef7\u5f71\u54cd": 10.0,
+                    "\u884c\u60c5\u5dee\u5f02": 6.0,
+                    "\u6263\u9664\u884c\u60c5\u540e\u91c7\u8d2d\u7ee9\u6548": 4.0,
+                    "\u4fee\u5f62\u5229\u7528\u7387\u5f71\u54cd": 1.0,
+                    "\u635f\u8017\u7387\u5f71\u54cd": 0.0,
+                    "\u4fee\u5f62\u4eba\u5de5\u6210\u672c\u5f71\u54cd": 1.0,
+                    "\u7efc\u5408\u5f71\u54cd": 6.0,
+                    "6\u6708\u4ea7\u91cf": 5.0,
+                    "Q4\u6708\u5747\u4ea7\u91cf": 7.0,
+                },
+            ]
+        )
+
+        summary = APP.build_special_product_family_summary(audit, "6", "Q4")
+
+        self.assertEqual(summary.iloc[0]["\u4ea7\u54c1\u65cf"], "\u4e1c\u65b9\u7504\u9009\u9e21\u6392")
+        self.assertEqual(summary.iloc[1]["\u4ea7\u54c1\u65cf"], "\u5fb7\u514b\u58eb\u9e21\u5757")
+        total = summary[summary["\u4ea7\u54c1\u65cf"] == "\u5408\u8ba1"].iloc[0]
+        self.assertEqual(total["\u884c\u60c5\u5dee\u5f02"], 86.0)
+        self.assertEqual(total["6\u6708\u4ea7\u91cf"], 15.0)
+
+    def test_incomplete_special_record_is_skipped(self):
+        records = [
+            {
+                "plant": "TJ",
+                "month_tsc_rows": [
+                    {
+                        "\u4fee\u884c\u540e\u539f\u6599": "39000400",
+                        "\u884c\u7c7b\u578b": "6\u6708\u5b9e\u9645\u5355\u4ef7",
+                        "\u534a\u6210\u54c1\u5165\u5e93\u91cf": 10.0,
+                    }
+                ],
+                "market_impact_map": {},
+            }
+        ]
+
+        self.assertFalse(APP._is_complete_special_record(records[0], "Q4"))
+
+    def test_empty_special_record_is_skipped(self):
+        record = {
+            "plant": "YZ",
+            "month_tsc_rows": [],
+            "month_part_rows": [],
+            "market_impact_map": {},
+            "q_label": "Q4",
+        }
+
+        self.assertFalse(APP._is_complete_special_record(record, "Q4"))
+
+    def test_special_record_is_skipped_when_any_positive_material_is_incomplete(self):
+        def rows(mat, qty, *, include_total=True):
+            current = {
+                "修行后原料": mat,
+                "行类型": "6月实际单价",
+                "半成品入库量": qty,
+            }
+            if not include_total:
+                return [current]
+            return [
+                current,
+                {
+                    **current,
+                    "行类型": "对半成品成本的影响",
+                    "影响口径": "总成本",
+                    "修形前原料综合耗用单价": 1.0,
+                    "修形利用率": 1.0,
+                    "损耗率": 1.0,
+                    "半成品修形人工成本": 1.0,
+                    "半成品总成本": 4.0,
+                },
+            ]
+
+        record = {
+            "plant": "DL",
+            "month_tsc_rows": rows("39000001", 10.0) + rows("39000002", 5.0, include_total=False),
+            "month_part_rows": [
+                {"修行后原料": "39000001"},
+                {"修行后原料": "39000002"},
+            ],
+            "market_impact_map": {
+                "39000001": {"market_total_impact": 2.0},
+                "39000002": {"market_total_impact": 1.0},
+            },
+            "q_label": "Q4",
+        }
+
+        self.assertFalse(APP._is_complete_special_record(record, "Q4"))
+
+    def test_special_export_visibility_and_sheet1_exclusion(self):
+        month_qty_col = "6\u6708\u4ea7\u91cf"
+        q_qty_col = "Q4\u6708\u5747\u4ea7\u91cf"
+        standard_summary = pd.DataFrame(
+            [
+                {
+                    "\u5de5\u5382": "\u5408\u8ba1",
+                    "\u539f\u6599\u91c7\u8d2d\u5355\u4ef7\u5f71\u54cd": 0.0,
+                    "\u884c\u60c5\u5f71\u54cd": 0.0,
+                    "\u6263\u9664\u884c\u60c5\u540e\u91c7\u8d2d\u7ee9\u6548": 0.0,
+                    "\u4fee\u5f62\u5229\u7528\u7387\u5f71\u54cd": 0.0,
+                    "\u635f\u8017\u7387\u5f71\u54cd": 0.0,
+                    "\u4fee\u5f62\u4eba\u5de5\u6210\u672c\u5f71\u54cd": 0.0,
+                    "\u7efc\u5408\u5f71\u54cd": 0.0,
+                    month_qty_col: 0.0,
+                    q_qty_col: 0.0,
+                }
+            ]
+        )
+        special_summary = pd.DataFrame(
+            [
+                {
+                    "\u4ea7\u54c1\u65cf": "\u5408\u8ba1",
+                    "\u539f\u6599\u91c7\u8d2d\u5355\u4ef7\u5f71\u54cd": 999.0,
+                    "\u884c\u60c5\u5dee\u5f02": 800.0,
+                    "\u6263\u9664\u884c\u60c5\u540e\u91c7\u8d2d\u7ee9\u6548": 199.0,
+                    "\u4fee\u5f62\u5229\u7528\u7387\u5f71\u54cd": 0.0,
+                    "\u635f\u8017\u7387\u5f71\u54cd": 0.0,
+                    "\u4fee\u5f62\u4eba\u5de5\u6210\u672c\u5f71\u54cd": 0.0,
+                    "\u7efc\u5408\u5f71\u54cd": 199.0,
+                    month_qty_col: 10.0,
+                    q_qty_col: 0.0,
+                }
+            ]
+        )
+        ratio = pd.DataFrame(columns=["\u5de5\u5382", "\u6708\u4efd", "\u51bb\u54c1", "\u9c9c\u54c1", "\u5408\u8ba1"])
+        plant = pd.DataFrame(columns=["\u5de5\u5382", "\u6708\u4efd", "\u5408\u8ba1"])
+        audit = APP.build_audit_detail([], "6", "Q4", "\u5176\u4ed6")
+        special_audit = APP.build_audit_detail([], "6", "Q4", "\u7279\u6b8a").rename(
+            columns={"\u884c\u60c5\u5f71\u54cd": "\u884c\u60c5\u5dee\u5f02"}
+        )
+        output = io.BytesIO()
+
+        APP.export_calculated_workbook(
+            output,
+            "6",
+            "Q4",
+            "Q4",
+            [],
+            [],
+            [],
+            standard_summary,
+            standard_summary,
+            standard_summary,
+            ratio,
+            ratio,
+            ratio,
+            plant,
+            plant,
+            plant,
+            audit,
+            audit,
+            audit,
+            factory_material_profile={
+                "raw_quantity_impact": 0.0,
+                "palm_quantity_impact": 0.0,
+                "non_palm_quantity_impact": 0.0,
+                "palm_purchase_performance": 0.0,
+                "non_palm_purchase_performance": 0.0,
+            },
+            special_records=[],
+            special_s1=special_summary,
+            special_audit=special_audit,
+        )
+        output.seek(0)
+        from openpyxl import load_workbook
+
+        wb = load_workbook(output, data_only=True)
+        self.assertEqual(wb["\u7279\u6b8a"].sheet_state, "visible")
+        for name in ("\u7279\u6b8a\u660e\u7ec6", "\u7279\u6b8a\u4ea7\u54c1\u65cf\u6c47\u603b", "\u7279\u6b8a\u6838\u5bf9", "\u7279\u6b8a\u539f\u6599\u660e\u7ec6"):
+            self.assertEqual(wb[name].sheet_state, "hidden")
+        self.assertEqual(wb["Sheet1"]["F12"].value, 0.0)
 
     def test_baseline_actual_rows_prefer_quarter_label_over_25_year_rows(self):
         md = {
@@ -552,6 +894,111 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertCellFloat(ws, "AH3", 0.6)
         self.assertCellFloat(ws, "AR3", 1.0)
         self.assertIsNone(ws["AR100"].value)
+
+    def test_month_total_impact_is_authoritative_over_q_manual_fallback(self):
+        current = {
+            "修行后原料": "39000182",
+            "行类型": "8月实际单价",
+            "半成品入库量": 10.0,
+        }
+        total = {
+            **current,
+            "行类型": "对半成品成本的影响",
+            "影响口径": "总成本",
+            "修形前原料综合耗用单价": 1.0,
+            "修形利用率": 2.0,
+            "损耗率": 3.0,
+            "半成品修形人工成本": 5.0,
+            "半成品总成本": 11.0,
+        }
+        md = {
+            "8月实际单价": [current],
+            "对半成品成本的影响": [total],
+        }
+
+        result = APP.resolve_material_impact(
+            "腿肉",
+            md,
+            {},
+            "Q4",
+            fallback_actual_map={"39000182": {"lab": 99.0}},
+        )
+
+        self.assertEqual(result["半成品修形人工成本"], 5.0)
+        self.assertEqual(result["半成品总成本"], 11.0)
+
+    def test_zero_special_total_is_rebuilt_using_material_subtype(self):
+        current = {
+            "产品族": "德克士鸡块",
+            "修行后原料": "39000400",
+            "使用半成品规格": "spec",
+            "行类型": "8月实际单价",
+            "修形前原料综合耗用单价": 10.0,
+            "修形利用率": 0.5,
+            "损耗率": 0.1,
+            "半成品原料成本": 15.0,
+            "半成品修形人工成本": 2.0,
+            "半成品入库量": 10.0,
+        }
+        previous = {
+            **current,
+            "行类型": "25年Q4实际单价",
+            "修形前原料综合耗用单价": 9.0,
+            "半成品原料成本": 13.0,
+            "半成品修形人工成本": 1.0,
+            "半成品入库量": None,
+        }
+        total = {
+            **current,
+            "行类型": "对半成品成本的影响",
+            "影响口径": "总成本",
+            "修形前原料综合耗用单价": 0.0,
+            "修形利用率": 0.0,
+            "损耗率": 0.0,
+            "半成品原料成本": 0.0,
+            "半成品修形人工成本": 0.0,
+            "半成品总成本": 0.0,
+        }
+        md = {
+            "8月实际单价": [current],
+            "25年Q4实际单价": [previous],
+            "对半成品成本的影响": [total],
+        }
+
+        result = APP.resolve_material_impact(
+            "特殊",
+            md,
+            {},
+            "Q4",
+            calculation_kind_map={"39000400": "胸肉"},
+        )
+
+        self.assertAlmostEqual(result["修形前原料综合耗用单价"], 20.4)
+        self.assertAlmostEqual(result["修形利用率"], -6.4)
+        self.assertAlmostEqual(result["损耗率"], 6.0)
+        self.assertAlmostEqual(result["半成品修形人工成本"], 10.0)
+        self.assertAlmostEqual(result["半成品总成本"], 30.0)
+
+    def test_full_wing_child_codes_are_discovered_from_group_sheet(self):
+        buf = io.BytesIO()
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "其他-全翅"
+        ws.append(["物料号", "输出物料"])
+        ws.append(["全翅分割", 39000433])
+        ws.append(["全翅分割", "39000467"])
+        wb.save(buf)
+        buf.seek(0)
+
+        self.assertEqual(
+            APP._extract_full_wing_child_materials(buf),
+            {"39000433", "39000467"},
+        )
+
+    def test_group_level_q_quantity_does_not_fall_back_to_month_quantity(self):
+        impact = {"半成品入库量": 26.174, "组级记录": True}
+
+        self.assertEqual(APP._resolve_effective_q_qty(None, impact, "其他"), 0.0)
 
 
 if __name__ == "__main__":
