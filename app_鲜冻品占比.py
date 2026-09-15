@@ -2101,6 +2101,22 @@ def _mark_full_wing_group_rows(rows):
     return marked
 
 
+def _valid_full_wing_group_total_rows(rows):
+    """Keep complete, non-zero full-wing group totals from the source TSC."""
+    valid = []
+    for source_row in rows or []:
+        row = dict(source_row)
+        if norm_code(row.get("修行后原料")) != "全翅分割":
+            continue
+        if not _is_group_level_row(row) or not _has_complete_total_metrics(row):
+            continue
+        values = [to_num(row.get(key)) for key in TOTAL_IMPACT_METRIC_KEYS]
+        if not any(value is not None and abs(value) > 1e-12 for value in values):
+            continue
+        valid.append(row)
+    return valid
+
+
 def _extract_full_wing_child_materials(source):
     """Return output material codes represented by the group-level full-wing TSC."""
     wb = _load_workbook_cached(source, data_only=True)
@@ -2180,6 +2196,8 @@ def _resolve_market_impact_value(market_payload: dict | None, month_qty=None, q_
 
 def _calc_market_gap(kind: str, price_impact, market_map: dict, mat, month_qty, q_qty, impact_row):
     price_gap = to_num(price_impact) or 0.0
+    if _is_group_level_row(impact_row) and norm_code(mat) == "全翅分割":
+        return 0.0
     if str(kind).strip() == "其他":
         return price_gap
     if str(kind).strip() == "特殊":
@@ -4633,19 +4651,27 @@ if month_files and q_files:
                 q_rows = _replace_impact_rows(q_rows_raw, _extract_total_impact_rows(qf, "其他"))
                 m_full_wing_rows_raw, _ = parse_tsc(m_full_wing_tsc) if m_full_wing_tsc is not None else ([], {})
                 q_full_wing_rows_raw, _ = parse_tsc(q_full_wing_tsc) if q_full_wing_tsc is not None else ([], {})
+                m_full_wing_total_rows = _mark_full_wing_group_rows(
+                    _extract_total_impact_rows(mf, "其他-全翅")
+                )
+                q_full_wing_total_rows = _mark_full_wing_group_rows(
+                    _extract_total_impact_rows(qf, "其他-全翅")
+                )
+                if plant_code == "BB2":
+                    q_full_wing_group_totals = _valid_full_wing_group_total_rows(q_full_wing_total_rows)
+                    if q_full_wing_group_totals:
+                        m_full_wing_total_rows = q_full_wing_group_totals
                 m_full_wing_rows = _mark_full_wing_group_rows(
                     _replace_impact_rows(
                         m_full_wing_rows_raw,
-                        _extract_total_impact_rows(mf, "其他-全翅"),
+                        m_full_wing_total_rows,
                     )
                 )
-                m_total_rows.extend(
-                    _mark_full_wing_group_rows(_extract_total_impact_rows(mf, "其他-全翅"))
-                )
+                m_total_rows.extend(m_full_wing_total_rows)
                 q_full_wing_rows = _mark_full_wing_group_rows(
                     _replace_impact_rows(
                         q_full_wing_rows_raw,
-                        _extract_total_impact_rows(qf, "其他-全翅"),
+                        q_full_wing_total_rows,
                     )
                 )
                 m_rows.extend(m_full_wing_rows)
