@@ -1040,6 +1040,89 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         self.assertEqual(APP._resolve_effective_q_qty(None, impact, "其他"), 0.0)
 
+    def test_full_wing_group_is_rebuilt_with_source_formula(self):
+        current = {
+            "产品族": "全翅分割",
+            "修行后原料": "全翅分割",
+            "使用半成品规格": "全翅",
+            "行类型": "8月实际单价",
+            "修形前原料综合耗用单价": 21.511748053137886,
+            "修形利用率": 0.799328141701023,
+            "损耗率": 0.1525930676439152,
+            "半成品原料成本": 26.07124499390674,
+            "半成品修形人工成本": 3.8960586841904177,
+            "半成品入库量": 26.174,
+        }
+        previous = {
+            **current,
+            "行类型": "25年实际单价",
+            "修形前原料综合耗用单价": 22.935779699590356,
+            "修形利用率": 0.7252908511606738,
+            "损耗率": 0.10754264906690922,
+            "半成品原料成本": 28.97972952504289,
+            "半成品修形人工成本": 1.9922144460119593,
+            "半成品入库量": None,
+        }
+
+        result = APP._rebuild_full_wing_group_total([current, previous], [], "Q4")
+
+        self.assertAlmostEqual(result["修形前原料综合耗用单价"], -66.56042292114626)
+        self.assertAlmostEqual(result["修形利用率"], -30.193099975750147)
+        self.assertAlmostEqual(result["损耗率"], 20.626848778938726)
+        self.assertAlmostEqual(result["半成品修形人工成本"], 49.83121909008297)
+        self.assertAlmostEqual(result["半成品总成本"], -26.29545502787471)
+        self.assertAlmostEqual(result["行情影响"], -66.56042292114626)
+
+    def test_calibrated_zero_is_not_rebuilt_or_overwritten(self):
+        current = {
+            "产品族": "鸡米花",
+            "修行后原料": "39000134",
+            "使用半成品规格": "spec",
+            "行类型": "8月实际单价",
+            "修形前原料综合耗用单价": 10.79,
+            "半成品入库量": 10.0,
+        }
+        parsed = {
+            **current,
+            "行类型": "对半成品成本的影响",
+            "影响口径": "总成本",
+            "修形前原料综合耗用单价": 5.0,
+            "修形利用率": 2.0,
+            "损耗率": 1.0,
+            "半成品修形人工成本": 1.0,
+            "半成品总成本": 9.0,
+        }
+        calibrated = {
+            **parsed,
+            "修形利用率": 0.0,
+            "半成品总成本": 7.0,
+            "行情影响": 0.0,
+        }
+        record = {
+            "plant": "BB1",
+            "month_tsc_rows": [current, parsed],
+            "q_tsc_rows": [],
+            "allowed_mats": {"39000134"},
+            "authoritative_impact_map": {"39000134": calibrated},
+            "month_total_impact_map": {"39000134": parsed},
+        }
+
+        audit = APP.build_audit_detail([record], "8", "Q4", "胸肉")
+        detail, _ = APP._build_kind_detail_df(audit, "8", "Q4")
+
+        self.assertEqual(audit.iloc[0]["修形利用率影响"], 0.0)
+        self.assertEqual(audit.iloc[0]["行情影响"], 0.0)
+        self.assertEqual(audit.iloc[0]["耗用单价"], 10.79)
+        self.assertEqual(detail.iloc[0]["耗用单价"], 10.79)
+        self.assertEqual(list(detail.columns)[3], "耗用单价")
+
+    def test_full_wing_market_uses_explicit_other_category_value(self):
+        impact = {"组级记录": True, "行情影响": -66.56042292114626}
+
+        result = APP._calc_market_gap("其他", -66.56042292114626, {}, "全翅分割", 26.174, 0.0, impact)
+
+        self.assertAlmostEqual(result, -66.56042292114626)
+
 
 if __name__ == "__main__":
     unittest.main()

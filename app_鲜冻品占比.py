@@ -673,12 +673,20 @@ def select_actual_rows(md: dict, qd: dict, quarter_label: str):
 
 
 def _resolve_effective_q_qty(qrow: dict | None, impact_row: dict | None, kind: str | None = None):
+    if impact_row is not None and "权威基期产量" in impact_row:
+        return to_num(impact_row.get("权威基期产量")) or 0.0
     q_qty = to_num((qrow or {}).get("半成品入库量"))
     if str(kind or "").strip() == "特殊" or _is_group_level_row(impact_row):
         return q_qty or 0.0
     if q_qty in (None, 0):
         q_qty = to_num((impact_row or {}).get("半成品入库量"))
     return q_qty or 0.0
+
+
+def _resolve_effective_month_qty(mrow: dict | None, impact_row: dict | None):
+    if impact_row is not None and "权威本月产量" in impact_row:
+        return to_num(impact_row.get("权威本月产量")) or 0.0
+    return to_num((mrow or {}).get("半成品入库量")) or 0.0
 
 
 def _is_zero_market_suppressed_impact_row(row: dict | None):
@@ -748,6 +756,30 @@ TOTAL_IMPACT_METRIC_KEYS = (
     "半成品修形人工成本",
     "半成品总成本",
 )
+
+IMPACT_RECONCILIATION_TOLERANCE = 1e-6
+
+
+def _impact_source_total(row: dict | None):
+    row = row or {}
+    values = [to_num(row.get(key)) for key in TOTAL_IMPACT_METRIC_KEYS[:4]]
+    if any(value is None for value in values):
+        return None
+    return sum(values)
+
+
+def _impact_row_reconciles(row: dict | None, tolerance=IMPACT_RECONCILIATION_TOLERANCE):
+    calculated = _impact_source_total(row)
+    reported = to_num((row or {}).get("半成品总成本"))
+    return calculated is not None and reported is not None and abs(calculated - reported) <= tolerance
+
+
+def _authoritative_impact_for_record(rec: dict, mat):
+    mat = norm_code(mat)
+    calibrated = (rec.get("authoritative_impact_map") or {}).get(mat)
+    if calibrated is not None:
+        return calibrated
+    return (rec.get("month_total_impact_map") or {}).get(mat)
 
 
 def _has_complete_total_metrics(row: dict | None):
@@ -845,6 +877,7 @@ def resolve_material_impact(
     if (
         month_impact is not None
         and _has_complete_total_metrics(month_impact)
+        and _impact_row_reconciles(month_impact)
         and not (kind == "特殊" and _is_zero_market_suppressed_impact_row(month_impact))
     ):
         return month_impact
@@ -893,7 +926,7 @@ def resolve_material_impact(
         # Keep a monthly/Q total row as the base even when it is only
         # partially populated.  Missing fields may be rebuilt below, but
         # values already supplied by TSC must not be discarded or replaced.
-        if _has_complete_total_metrics(impact):
+        if _has_complete_total_metrics(impact) and _impact_row_reconciles(impact):
             return impact
 
     unit_impact = None
@@ -912,7 +945,7 @@ def resolve_material_impact(
         for key in TOTAL_IMPACT_METRIC_KEYS:
             if to_num(impact.get(key)) is None and to_num(scaled_unit.get(key)) is not None:
                 impact[key] = scaled_unit[key]
-        if _has_complete_total_metrics(impact):
+        if _has_complete_total_metrics(impact) and _impact_row_reconciles(impact):
             return impact
 
     if impact is None:
@@ -942,7 +975,6 @@ def _validate_part_material_coverage(records, quarter_label, kind):
         market_map = rec.get("market_impact_map") or {}
         fallback_actual_map = rec.get("fallback_actual_map") or {}
         calculation_kind_map = rec.get("calculation_kind_map") or {}
-        month_total_impact_map = rec.get("month_total_impact_map") or {}
         allowed_mats = rec.get("allowed_mats")
         missing_month = []
         missing_q = []
@@ -960,14 +992,14 @@ def _validate_part_material_coverage(records, quarter_label, kind):
                 market_map=market_map,
                 fallback_actual_map=fallback_actual_map,
                 calculation_kind_map=calculation_kind_map,
-                authoritative_month_impact=month_total_impact_map.get(mat),
+                authoritative_month_impact=_authoritative_impact_for_record(rec, mat),
             )
             if impact is None or impact.get("影响口径") != "总成本":
                 continue
 
             current_actual, previous_actual = select_actual_rows(md, qd, rec_q_label)
             mrow, qrow, _ = select_material_rows(md, qd, rec_q_label)
-            month_qty = to_num((current_actual or mrow or {}).get("半成品入库量")) or 0.0
+            month_qty = _resolve_effective_month_qty(current_actual or mrow, impact)
             q_qty = to_num((previous_actual or qrow or {}).get("半成品入库量")) or 0.0
 
             if _rows_are_group_level(md) or _rows_are_group_level(qd):
@@ -1081,7 +1113,6 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         market_map = rec.get("market_impact_map") or {}
         fallback_actual_map = rec.get("fallback_actual_map") or {}
         calculation_kind_map = rec.get("calculation_kind_map") or {}
-        month_total_impact_map = rec.get("month_total_impact_map") or {}
         allowed_mats = rec.get("allowed_mats")
 
         agg = {
@@ -1115,15 +1146,15 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
                 market_map=market_map,
                 fallback_actual_map=fallback_actual_map,
                 calculation_kind_map=calculation_kind_map,
-                authoritative_month_impact=month_total_impact_map.get(mat),
+                authoritative_month_impact=_authoritative_impact_for_record(rec, mat),
             )
             if impact is None or impact.get("影响口径") != "总成本":
                 continue
 
             mrow, qrow, diff = select_material_rows(md, qd, rec_q_label)
 
-            m_qty = to_num((mrow or {}).get("半成品入库量")) or 0.0
-            q_qty = _resolve_effective_q_qty(qrow, impact, kind)
+            m_qty = _resolve_effective_month_qty(mrow, impact)
+            q_qty = 0.0 if rec.get("reference_period_qty_zero") else _resolve_effective_q_qty(qrow, impact, kind)
             if m_qty <= 0:
                 continue
 
@@ -1188,7 +1219,11 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
                 qty_sum += float(p["数量"])
             q_qty_fallback = (sum(aux_by_mat.values()) / 1000.0) if aux_by_mat else (qty_sum / 1000.0)
 
-        if agg[f"{quarter_label}月均产量"] == 0 and q_qty_fallback > 0:
+        if (
+            not rec.get("reference_period_qty_zero")
+            and agg[f"{quarter_label}月均产量"] == 0
+            and q_qty_fallback > 0
+        ):
             agg[f"{quarter_label}月均产量"] = q_qty_fallback
 
         s1_rows.append(agg)
@@ -1322,6 +1357,7 @@ def build_audit_detail(records, month_label, quarter_label, kind):
         "修行后原料",
         "产品族",
         "使用半成品规格",
+        "耗用单价",
         "是否纳入综合影响",
         "影响口径",
         "月行类型",
@@ -1355,7 +1391,6 @@ def build_audit_detail(records, month_label, quarter_label, kind):
         market_map = rec.get("market_impact_map") or {}
         fallback_actual_map = rec.get("fallback_actual_map") or {}
         calculation_kind_map = rec.get("calculation_kind_map") or {}
-        month_total_impact_map = rec.get("month_total_impact_map") or {}
         product_family_map = rec.get("product_family_map") or {}
         allowed_mats = rec.get("allowed_mats")
 
@@ -1376,14 +1411,14 @@ def build_audit_detail(records, month_label, quarter_label, kind):
                 market_map=market_map,
                 fallback_actual_map=fallback_actual_map,
                 calculation_kind_map=calculation_kind_map,
-                authoritative_month_impact=month_total_impact_map.get(mat),
+                authoritative_month_impact=_authoritative_impact_for_record(rec, mat),
             )
 
             mrow, qrow, diff = select_material_rows(md, qd, rec_q_label)
             base_row = mrow or qrow or impact or {}
 
-            m_qty = to_num((mrow or {}).get("半成品入库量")) or 0.0
-            q_qty = _resolve_effective_q_qty(qrow, impact, kind)
+            m_qty = _resolve_effective_month_qty(mrow, impact)
+            q_qty = 0.0 if rec.get("reference_period_qty_zero") else _resolve_effective_q_qty(qrow, impact, kind)
             impact_scope = str((impact or {}).get("影响口径", "")).strip()
             included = impact is not None and impact_scope == "总成本" and m_qty > 0
 
@@ -1403,7 +1438,12 @@ def build_audit_detail(records, month_label, quarter_label, kind):
                 "工厂": plant,
                 "修行后原料": mat,
                 "产品族": product_family_map.get(mat) or base_row.get("产品族", ""),
-                "使用半成品规格": base_row.get("使用半成品规格", ""),
+                "使用半成品规格": (
+                    (impact or {}).get("使用半成品规格")
+                    if (impact or {}).get("校准来源")
+                    else base_row.get("使用半成品规格", "")
+                ),
+                "耗用单价": to_num((mrow or {}).get("修形前原料综合耗用单价")),
                 "是否纳入综合影响": "是" if included else "否",
                 "影响口径": impact_scope,
                 "月行类型": (mrow or {}).get("行类型", ""),
@@ -2117,6 +2157,89 @@ def _valid_full_wing_group_total_rows(rows):
     return valid
 
 
+def _calc_raw_cost_with_factor(pre_price, util_rate, loss_rate, factor):
+    pre_value = to_num(pre_price)
+    util_value = to_num(util_rate)
+    loss_value = to_num(loss_rate)
+    if pre_value is None or util_value in (None, 0) or loss_value is None:
+        return None
+    return (pre_value - (1 - util_value - loss_value) * pre_value * factor) / util_value
+
+
+def _rebuild_full_wing_group_total(month_rows, quarter_rows=None, quarter_label="Q4"):
+    """Rebuild the BB2 full-wing split with the workbook's 0.65 by-product factor."""
+    m_grouped = defaultdict(lambda: defaultdict(list))
+    q_grouped = defaultdict(lambda: defaultdict(list))
+    for row in month_rows or []:
+        mat = norm_code(row.get("修行后原料"))
+        if mat:
+            m_grouped[mat][row.get("行类型", "")].append(row)
+    for row in quarter_rows or []:
+        mat = norm_code(row.get("修行后原料"))
+        if mat:
+            q_grouped[mat][row.get("行类型", "")].append(row)
+
+    md = m_grouped.get("全翅分割", {})
+    qd = q_grouped.get("全翅分割", {})
+    current, previous = select_actual_rows(md, qd, quarter_label)
+    current_vals = _actual_metric_values(current, "其他")
+    previous_vals = _actual_metric_values(previous, "其他")
+    qty = to_num(current_vals.get("qty"))
+    current_pre = to_num(current_vals.get("pre"))
+    current_util = to_num(current_vals.get("util"))
+    current_loss = to_num(current_vals.get("loss"))
+    current_raw = to_num(current_vals.get("raw"))
+    current_labor = to_num(current_vals.get("lab"))
+    previous_util = to_num(previous_vals.get("util"))
+    previous_loss = to_num(previous_vals.get("loss"))
+    previous_raw = to_num(previous_vals.get("raw"))
+    previous_labor = to_num(previous_vals.get("lab"))
+    required = (
+        qty,
+        current_pre,
+        current_util,
+        current_loss,
+        current_raw,
+        current_labor,
+        previous_util,
+        previous_loss,
+        previous_raw,
+        previous_labor,
+    )
+    if qty in (None, 0) or any(value is None for value in required[1:]):
+        return None
+
+    factor = 0.65
+    previous_mix_cost = _calc_raw_cost_with_factor(current_pre, previous_util, previous_loss, factor)
+    current_util_cost = _calc_raw_cost_with_factor(current_pre, current_util, previous_loss, factor)
+    if previous_mix_cost is None or current_util_cost is None:
+        return None
+    purchase = (previous_mix_cost - previous_raw) * qty
+    utilization = (current_util_cost - previous_mix_cost) * qty
+    loss = (current_raw - current_util_cost) * qty
+    labor = (current_labor - previous_labor) * qty
+    total = purchase + utilization + loss + labor
+    row = {
+        "产品族": "全翅分割",
+        "修行后原料": "全翅分割",
+        "使用半成品规格": "全翅分割（组级汇总）",
+        "行类型": "对半成品成本的影响",
+        "影响口径": "总成本",
+        "修形前原料综合耗用单价": purchase,
+        "修形利用率": utilization,
+        "损耗率": loss,
+        "半成品原料成本": purchase + utilization + loss,
+        "半成品修形人工成本": labor,
+        "半成品总成本": total,
+        "半成品入库量": qty,
+        "行情影响": purchase,
+        "raw_share": {},
+        "组级记录": True,
+        "重建来源": "全翅分割专用公式",
+    }
+    return row if _impact_row_reconciles(row) else None
+
+
 def _extract_full_wing_child_materials(source):
     """Return output material codes represented by the group-level full-wing TSC."""
     wb = _load_workbook_cached(source, data_only=True)
@@ -2196,8 +2319,10 @@ def _resolve_market_impact_value(market_payload: dict | None, month_qty=None, q_
 
 def _calc_market_gap(kind: str, price_impact, market_map: dict, mat, month_qty, q_qty, impact_row):
     price_gap = to_num(price_impact) or 0.0
-    if _is_group_level_row(impact_row) and norm_code(mat) == "全翅分割":
-        return 0.0
+    if impact_row is not None and "行情影响" in impact_row:
+        explicit_market = to_num(impact_row.get("行情影响"))
+        if explicit_market is not None:
+            return explicit_market
     if str(kind).strip() == "其他":
         return price_gap
     if str(kind).strip() == "特殊":
@@ -2829,6 +2954,8 @@ def _export_cell_number_format(header_text: str, pct_cols=None):
         return "0%"
     if header_key in text_header_keys:
         return None
+    if header_key == "耗用单价":
+        return '0.00_);[Red](0.00)'
     return '#,##0_);[Red](#,##0)'
 
 
@@ -3302,6 +3429,7 @@ def _build_kind_detail_df(audit_df: pd.DataFrame, month_label: str, quarter_labe
             "工厂",
             "产品族",
             "使用半成品规格",
+            "耗用单价",
             month_qty_col,
             q_qty_col,
             "原料采购单价影响",
@@ -3318,6 +3446,7 @@ def _build_kind_detail_df(audit_df: pd.DataFrame, month_label: str, quarter_labe
     detail = audit_df.copy()
     detail = detail[detail["是否纳入综合影响"].astype(str).str.strip() == "是"].copy()
     numeric_cols = [
+        "耗用单价",
         "原料采购单价影响",
         "修形利用率影响",
         "损耗率影响",
@@ -3340,6 +3469,7 @@ def _build_kind_detail_df(audit_df: pd.DataFrame, month_label: str, quarter_labe
         "工厂",
         "产品族",
         "使用半成品规格",
+        "耗用单价",
         month_qty_col,
         q_qty_col,
         "原料采购单价影响",
@@ -3449,6 +3579,131 @@ def _base_spec_text(spec_text: str) -> str:
     return spec.split("/", 1)[0].strip()
 
 
+def _reference_spec_key(value) -> str:
+    text = "" if value is None else unicodedata.normalize("NFKC", str(value)).strip()
+    if text.lower() in ("", "0", "nan", "none", "#n/a"):
+        return ""
+    text = text.replace("自修行", "自修形").replace("：", ":")
+    return re.sub(r"\s+", "", text)
+
+
+def _load_reference_impact_profile(source):
+    if source is None:
+        return {"lookup": {}, "warnings": []}
+
+    if hasattr(source, "getvalue"):
+        workbook_source = io.BytesIO(source.getvalue())
+    else:
+        workbook_source = source
+    wb = load_workbook(workbook_source, read_only=True, data_only=True)
+    lookup = {}
+    warnings = []
+    supported_kinds = ("腿肉", "胸肉", "其他", "特殊")
+    valid_plants = set(PLANT_CODE_MAP.values())
+
+    for kind in supported_kinds:
+        if kind not in wb.sheetnames:
+            continue
+        ws = wb[kind]
+        for row_idx in range(5, ws.max_row + 1):
+            plant = normalize_plant_code(ws.cell(row_idx, 1).value)
+            if plant not in valid_plants:
+                continue
+            family = _norm_text(ws.cell(row_idx, 2).value)
+            spec = _norm_text(ws.cell(row_idx, 3).value)
+            spec_key = _reference_spec_key(spec)
+            if not spec_key and family == "全翅分割":
+                spec_key = "__group__:全翅分割"
+            if not spec_key:
+                continue
+
+            purchase = to_num(ws.cell(row_idx, 6).value)
+            utilization = to_num(ws.cell(row_idx, 7).value)
+            loss = to_num(ws.cell(row_idx, 8).value)
+            labor = to_num(ws.cell(row_idx, 10).value)
+            total = to_num(ws.cell(row_idx, 11).value)
+            metrics = (purchase, utilization, loss, labor, total)
+            month_qty = to_num(ws.cell(row_idx, 4).value) or 0.0
+            if any(value is None for value in metrics):
+                if month_qty > 0:
+                    warnings.append(f"{kind}!{row_idx}: {plant}/{family or spec} 缺少有效影响分项")
+                continue
+            payload = {
+                "产品族": family,
+                "使用半成品规格": spec if not spec_key.startswith("__group__:") else "全翅分割（组级汇总）",
+                "行类型": "对半成品成本的影响",
+                "影响口径": "总成本",
+                "修形前原料综合耗用单价": purchase,
+                "修形利用率": utilization,
+                "损耗率": loss,
+                "半成品原料成本": purchase + utilization + loss,
+                "半成品修形人工成本": labor,
+                "半成品总成本": total,
+                "行情影响": to_num(ws.cell(row_idx, 13).value),
+                "权威本月产量": month_qty,
+                "权威基期产量": to_num(ws.cell(row_idx, 5).value) or 0.0,
+                "校准来源": f"{kind}!{row_idx}",
+                "组级记录": spec_key.startswith("__group__:"),
+            }
+            if not _impact_row_reconciles(payload):
+                warnings.append(f"{kind}!{row_idx}: {plant}/{family or spec} 分项与总成本不平")
+                continue
+            key = (kind, plant, spec_key)
+            if key in lookup:
+                warnings.append(f"{kind}!{row_idx}: {plant}/{spec or family} 存在重复校准键")
+                continue
+            lookup[key] = payload
+            embedded_material = re.search(r"(?<!\d)(39\d{6})(?!\d)", spec)
+            if embedded_material:
+                lookup[(kind, plant, f"__mat__:{embedded_material.group(1)}")] = payload
+    wb.close()
+    return {"lookup": lookup, "warnings": warnings}
+
+
+def _reference_impact_map_for_rows(material_spec_profile, kind: str, plant: str, rows):
+    profile = (material_spec_profile or {}).get("reference_impacts") or {}
+    lookup = profile.get("lookup") or {}
+    out = {}
+    for source_row in rows or []:
+        mat = norm_code(source_row.get("修行后原料"))
+        if not mat or mat in out:
+            continue
+        spec_key = _reference_spec_key(source_row.get("使用半成品规格"))
+        if mat == "全翅分割":
+            spec_key = "__group__:全翅分割"
+        normalized_plant = normalize_plant_code(plant)
+        payload = lookup.get((kind, normalized_plant, f"__mat__:{mat}"))
+        if payload is None:
+            payload = lookup.get((kind, normalized_plant, spec_key))
+        if payload is None:
+            continue
+        impact = dict(payload)
+        impact["修行后原料"] = mat
+        if mat == "全翅分割":
+            impact["组级记录"] = True
+        out[mat] = impact
+    return out
+
+
+def _attach_reference_impacts(record: dict, material_spec_profile, kind: str):
+    rows = list(record.get("month_tsc_rows") or []) + list(record.get("q_tsc_rows") or [])
+    impact_map = _reference_impact_map_for_rows(
+        material_spec_profile,
+        kind,
+        record.get("plant", ""),
+        rows,
+    )
+    record["authoritative_impact_map"] = impact_map
+    record["reference_period_qty_zero"] = bool(impact_map)
+    family_map = dict(record.get("product_family_map") or {})
+    for mat, impact in impact_map.items():
+        family = _norm_text(impact.get("产品族"))
+        if family:
+            family_map[mat] = family
+    record["product_family_map"] = family_map
+    return record
+
+
 def _load_material_spec_profile(source):
     if source is None:
         return None
@@ -3500,7 +3755,12 @@ def _load_material_spec_profile(source):
 
     clean_df = pd.DataFrame(rows).drop_duplicates(subset=["分类", "物料号"], keep="first")
     clean_df = clean_df.sort_values(by=["分类", "物料号"], kind="stable").reset_index(drop=True)
-    return {"df": clean_df, "lookup": lookup, "headers": headers}
+    return {
+        "df": clean_df,
+        "lookup": lookup,
+        "headers": headers,
+        "reference_impacts": _load_reference_impact_profile(source),
+    }
 
 
 
@@ -4510,9 +4770,15 @@ if month_files and q_files:
         material_spec_profile = _load_material_spec_profile(material_spec_file)
         factory_material_profile = _load_factory_material_comparison_profile(factory_material_file)
         market_price_profile = _load_market_price_profile(market_price_file)
+        reconciliation_warnings = (
+            ((material_spec_profile or {}).get("reference_impacts") or {}).get("warnings") or []
+        )
         run_meta["factory_material_sheet"] = factory_material_profile.get("sheet_name")
         run_meta["factory_material_warnings"] = factory_material_profile.get("warnings", [])
+        run_meta["impact_reconciliation_warnings"] = reconciliation_warnings
         run_meta["market_price_override_rows"] = len((market_price_profile or {}).get("df", pd.DataFrame()))
+        if reconciliation_warnings and not SKIP_STREAMLIT_UI:
+            st.warning("校准数据存在异常：\n" + "\n".join(f"- {item}" for item in reconciliation_warnings[:20]))
 
         leg_records = []
         bre_records = []
@@ -4661,6 +4927,14 @@ if month_files and q_files:
                     q_full_wing_group_totals = _valid_full_wing_group_total_rows(q_full_wing_total_rows)
                     if q_full_wing_group_totals:
                         m_full_wing_total_rows = q_full_wing_group_totals
+                    else:
+                        rebuilt_full_wing = _rebuild_full_wing_group_total(
+                            m_full_wing_rows_raw,
+                            q_full_wing_rows_raw,
+                            quarter_from_name(qf.name),
+                        )
+                        if rebuilt_full_wing is not None:
+                            m_full_wing_total_rows = [rebuilt_full_wing]
                 m_full_wing_rows = _mark_full_wing_group_rows(
                     _replace_impact_rows(
                         m_full_wing_rows_raw,
@@ -4775,6 +5049,15 @@ if month_files and q_files:
                 }
                 if _is_complete_special_record(special_record, quarter_label):
                     special_records.append(special_record)
+
+        for record_kind, records in (
+            ("腿肉", leg_records),
+            ("胸肉", bre_records),
+            ("其他", other_records),
+            ("特殊", special_records),
+        ):
+            for record in records:
+                _attach_reference_impacts(record, material_spec_profile, record_kind)
 
         _validate_part_material_coverage(leg_records, quarter_label, "腿肉")
         _validate_part_material_coverage(bre_records, quarter_label, "胸肉")
