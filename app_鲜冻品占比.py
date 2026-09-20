@@ -3467,6 +3467,16 @@ def _month_text(month_label: str) -> str:
     return text if text.endswith("月") else f"{text}月"
 
 
+def _comparison_period_text(value: str, *, baseline: bool = False) -> str:
+    """Use the compact labels used by the standard comparison sheets."""
+    text = str(value or "").strip()
+    if baseline and ("2025年4" in text or "25年4" in text or "Q2-Q4" in text):
+        return "25年Q2-Q4"
+    if text.startswith("2026年"):
+        text = "26年" + text[len("2026年"):]
+    return text
+
+
 def _safe_float(value) -> float:
     num = to_num(value)
     return float(num) if num is not None else 0.0
@@ -4799,8 +4809,8 @@ def _write_ratio_compare_rows(
     q_values: tuple[float | None, float | None, float | None],
 ):
     ws[f"{plant_col}{start_row}"] = plant
-    ws[f"{label_col}{start_row}"] = month_label_text
-    ws[f"{label_col}{start_row + 1}"] = baseline_label
+    ws[f"{label_col}{start_row}"] = _comparison_period_text(month_label_text)
+    ws[f"{label_col}{start_row + 1}"] = _comparison_period_text(baseline_label, baseline=True)
     ws[f"{label_col}{start_row + 2}"] = "差异"
     for col, month_value, q_value in zip(value_cols, month_values, q_values):
         ws[f"{col}{start_row}"] = month_value
