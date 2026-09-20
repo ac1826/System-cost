@@ -1,4 +1,4 @@
-﻿import io
+import io
 import re
 import math
 import json
@@ -11,6 +11,7 @@ from collections import defaultdict
 from copy import deepcopy
 
 import pandas as pd
+from period_support import (filename_period, period_label, period_range, workbook_period, group_system_uploads, unique_baselines, filter_period_rows, cumulative_performance, cumulative_ratios, cumulative_spec_ratios, batch_archive)
 import streamlit as st
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
@@ -129,9 +130,20 @@ PLANT_CODE_MAP = {
     "大连": "DL",
 }
 
+FACTORY_COMPARISON_DETAIL_SHEETS = {
+    "BB09": "BB1",
+    "BB49": "BB2",
+    "TB11": "TX",
+    "TJ09": "TJ",
+    "LY05": "LY",
+    "YZ05": "YZ",
+    "GC11": "DL",
+}
+
 
 def normalize_plant_code(plant_name: str) -> str:
-    return PLANT_CODE_MAP.get(str(plant_name).strip(), str(plant_name).strip())
+    name = str(plant_name).strip()
+    return PLANT_CODE_MAP.get(name, 'BB1' if name.upper() == 'BB' else name.upper())
 
 
 MARKET_PRICE_TEMPLATE_SHEET = "行情价覆盖"
@@ -216,13 +228,13 @@ def month_from_name(name: str) -> str:
     m2 = re.search(r"_(\d{4})$", base)
     if m2:
         return str(int(m2.group(1)[-2:]))
-    return "11"
+    raise ValueError(f"无法识别月份：{name}，请使用带年月的文件名")
 
 
 def quarter_from_name(name: str) -> str:
     base = name.rsplit(".", 1)[0].upper()
     if "Q2-Q4" in base or "25Q2-Q4" in base:
-        return "Q2"
+        return "Q2-Q4"
 
     m = re.search(r"Q(\d+)", base, flags=re.IGNORECASE)
     if not m:
@@ -776,9 +788,8 @@ def _impact_row_reconciles(row: dict | None, tolerance=IMPACT_RECONCILIATION_TOL
 
 def _authoritative_impact_for_record(rec: dict, mat):
     mat = norm_code(mat)
-    calibrated = (rec.get("authoritative_impact_map") or {}).get(mat)
-    if calibrated is not None:
-        return calibrated
+    # 对照报表只用于核对和名称映射，不是当月成本数据源。
+    # 缺项由 resolve_material_impact 的源表回退路径处理。
     return (rec.get("month_total_impact_map") or {}).get(mat)
 
 
@@ -862,6 +873,9 @@ def resolve_material_impact(
         month_impact = match_impact_row({"对半成品成本的影响": impact_rows}, prefer_scope="总成本")
     if month_impact is None:
         month_impact = match_impact_row(md, prefer_scope="总成本")
+
+    if month_impact is not None and month_impact.get("新增无基期"):
+        return month_impact
 
     quarter_impact = None
     if "对半成品成本的影响" in qd:
@@ -1154,7 +1168,7 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             mrow, qrow, diff = select_material_rows(md, qd, rec_q_label)
 
             m_qty = _resolve_effective_month_qty(mrow, impact)
-            q_qty = 0.0 if rec.get("reference_period_qty_zero") else _resolve_effective_q_qty(qrow, impact, kind)
+            q_qty = _resolve_effective_q_qty(qrow, impact, kind)
             if m_qty <= 0:
                 continue
 
@@ -1176,8 +1190,6 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
                 m_fs[plant][t] += q
 
         for p in month_parts:
-            if kind == "腿肉" and _is_80g_part(p, code_to_spec, material_spec_profile):
-                continue
             q = p["数量"]
             raw_code = norm_code(p.get("原料号"))
             spec_text = code_to_spec.get(raw_code, "")
@@ -1193,8 +1205,6 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
                 q_fs[plant][t] += q
 
         for p in q_parts:
-            if kind == "腿肉" and _is_80g_part(p, code_to_spec, material_spec_profile):
-                continue
             q = p["数量"]
             raw_code = norm_code(p.get("原料号"))
             spec_text = code_to_spec.get(raw_code, "")
@@ -1220,8 +1230,7 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             q_qty_fallback = (sum(aux_by_mat.values()) / 1000.0) if aux_by_mat else (qty_sum / 1000.0)
 
         if (
-            not rec.get("reference_period_qty_zero")
-            and agg[f"{quarter_label}月均产量"] == 0
+            agg[f"{quarter_label}月均产量"] == 0
             and q_qty_fallback > 0
         ):
             agg[f"{quarter_label}月均产量"] = q_qty_fallback
@@ -1290,7 +1299,7 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         s2_rows += [
             {"工厂": p, "月份": f"{month_label}月", "冻品": mf / mt if mt else None, "鲜品": mx / mt if mt else None, "合计": 1 if mt else None},
             {"工厂": "", "月份": quarter_label, "冻品": qf / qt if qt else None, "鲜品": qx / qt if qt else None, "合计": 1 if qt else None},
-            {"工厂": "", "月份": "差异", "冻品": (mf / mt if mt else 0) - (qf / qt if qt else 0), "鲜品": (mx / mt if mt else 0) - (qx / qt if qt else 0), "合计": 0},
+            {"工厂": "", "月份": "差异", "冻品": _diff_ratio(mf / mt if mt else None, qf / qt if qt else None), "鲜品": _diff_ratio(mx / mt if mt else None, qx / qt if qt else None), "合计": _diff_ratio(1 if mt else None, 1 if qt else None)},
         ]
     if plants:
         mf = sum(m_fs[p]["冻品"] for p in plants)
@@ -1306,14 +1315,14 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         s2_rows += [
             {"工厂": "合计", "月份": f"{month_label}月", "冻品": month_frozen_ratio, "鲜品": month_fresh_ratio, "合计": 1 if mt else None},
             {"工厂": "", "月份": quarter_label, "冻品": q_frozen_ratio, "鲜品": q_fresh_ratio, "合计": q_total_ratio},
-            {"工厂": "", "月份": "差异", "冻品": (month_frozen_ratio or 0) - (q_frozen_ratio or 0), "鲜品": (month_fresh_ratio or 0) - (q_fresh_ratio or 0), "合计": _diff_ratio(1 if mt else None, q_total_ratio)},
+            {"工厂": "", "月份": "差异", "冻品": _diff_ratio(month_frozen_ratio, q_frozen_ratio), "鲜品": _diff_ratio(month_fresh_ratio, q_fresh_ratio), "合计": _diff_ratio(1 if mt else None, q_total_ratio)},
         ]
     s2 = pd.DataFrame(s2_rows)
 
-    spec_headers = _spec_headers_for_export(kind, material_spec_profile)
     if kind == "腿肉":
-        spec_headers = [h for h in spec_headers if h != "80g"]
-    extra_specs = sorted(sp for sp in spec_set if sp not in spec_headers and sp != "80g")
+        m_spec = _apply_leg_reference_amounts(records, m_spec, material_spec_profile)
+    spec_headers = _spec_headers_for_export(kind, material_spec_profile)
+    extra_specs = [] if kind == "腿肉" else sorted(sp for sp in spec_set if sp not in spec_headers)
     specs = list(spec_headers) + extra_specs
     spec_plant_slots = _plant_slots_for_kind(kind)
     spec_data_plants = sorted(p for p in set(list(m_spec.keys()) + list(q_spec.keys())) if p != "合计")
@@ -1326,21 +1335,26 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             for pp in spec_plants:
                 for k, v in m_spec[pp].items():
                     mm[k] += v
-                for k, v in q_spec[pp].items():
-                    qq[k] += v
+                if kind != "腿肉" or pp not in LEG_BASELINE_EXCLUDED_PLANTS:
+                    for k, v in q_spec[pp].items():
+                        qq[k] += v
         else:
             mm.update(m_spec[p])
             qq.update(q_spec[p])
-        mt, qt = sum(mm.values()), sum(qq.values())
+        if kind == "腿肉":
+            mt = sum(mm.values()) - mm.get("80g", 0.0)
+            qt = 0.0 if p in LEG_BASELINE_EXCLUDED_PLANTS else sum(qq.values())
+        else:
+            mt, qt = sum(mm.values()), sum(qq.values())
         r1 = {"工厂": p, "月份": f"{month_label}月"}
         r2 = {"工厂": "", "月份": quarter_label}
-        r3 = {"工厂": "", "月份": "差异"}
+        r3 = {"工厂": "", "月份": f"{month_label}月-{quarter_label}" if kind in ("腿肉", "胸肉") else "差异"}
         for sp in specs:
-            mv = mm[sp] / mt if mt and mm[sp] else None
-            qv = qq[sp] / qt if qt and qq[sp] else None
+            mv = mm[sp] / mt if mt else None
+            qv = 0.0 if kind == "腿肉" and p in LEG_BASELINE_EXCLUDED_PLANTS else (qq[sp] / qt if qt else None)
             r1[sp], r2[sp], r3[sp] = mv, qv, _diff_ratio(mv, qv)
-        r1["合计"] = 1 if mt else None
-        r2["合计"] = 1 if qt else None
+        r1["合计"] = sum(r1[sp] or 0.0 for sp in specs) if mt else None
+        r2["合计"] = 0.0 if kind == "腿肉" and p in LEG_BASELINE_EXCLUDED_PLANTS else (sum(r2[sp] or 0.0 for sp in specs) if qt else None)
         r3["合计"] = _diff_ratio(r1["合计"], r2["合计"])
         s3_rows += [r1, r2, r3]
     s3 = pd.DataFrame(s3_rows)
@@ -1359,6 +1373,7 @@ def build_audit_detail(records, month_label, quarter_label, kind):
         "使用半成品规格",
         "耗用单价",
         "是否纳入综合影响",
+        "未纳入原因",
         "影响口径",
         "月行类型",
         "Q行类型",
@@ -1418,9 +1433,18 @@ def build_audit_detail(records, month_label, quarter_label, kind):
             base_row = mrow or qrow or impact or {}
 
             m_qty = _resolve_effective_month_qty(mrow, impact)
-            q_qty = 0.0 if rec.get("reference_period_qty_zero") else _resolve_effective_q_qty(qrow, impact, kind)
+            q_qty = _resolve_effective_q_qty(qrow, impact, kind)
             impact_scope = str((impact or {}).get("影响口径", "")).strip()
             included = impact is not None and impact_scope == "总成本" and m_qty > 0
+            missing_reason = ""
+            if kind == "特殊":
+                if not _has_complete_total_metrics(impact) or not _impact_row_reconciles(impact):
+                    missing_reason = "缺少完整且可对账的成本影响分项"
+                elif mat not in market_map or not any(to_num(market_map[mat].get(k)) is not None for k in ("market_total_impact", "market_unit_impact")):
+                    missing_reason = "缺少特殊行情影响，不能计算扣除行情后绩效"
+                elif m_qty <= 0:
+                    missing_reason = "当期产量为空或为零"
+                included = included and not missing_reason
 
             price_impact = to_num((impact or {}).get("修形前原料综合耗用单价"))
             market_impact = _calc_market_gap(kind, price_impact, market_map, mat, m_qty, q_qty, impact)
@@ -1445,6 +1469,7 @@ def build_audit_detail(records, month_label, quarter_label, kind):
                 ),
                 "耗用单价": to_num((mrow or {}).get("修形前原料综合耗用单价")),
                 "是否纳入综合影响": "是" if included else "否",
+                "未纳入原因": missing_reason,
                 "影响口径": impact_scope,
                 "月行类型": (mrow or {}).get("行类型", ""),
                 "Q行类型": (qrow or {}).get("行类型", ""),
@@ -1466,6 +1491,8 @@ def build_audit_detail(records, month_label, quarter_label, kind):
 
     out = pd.DataFrame(rows)
     out = out.reindex(columns=cols)
+    if kind == "特殊":
+        out = _normalize_special_product_families(out)
     out = out.sort_values(by=["工厂", "是否纳入综合影响", "修行后原料"], ascending=[True, False, True], kind="stable")
     return out
 
@@ -1520,6 +1547,15 @@ def _is_complete_special_record(rec, quarter_label):
     return has_positive_month_qty
 
 
+def _normalize_special_product_families(df):
+    out = df.copy()
+    if "产品族" in out.columns:
+        out["产品族"] = out["产品族"].map(
+            lambda value: value.replace("无抗", "可溯源") if isinstance(value, str) else value
+        )
+    return out
+
+
 def build_special_product_family_summary(audit_df: pd.DataFrame, month_label: str, quarter_label: str):
     month_qty_col = f"{month_label}月产量"
     q_qty_col = f"{quarter_label}月均产量"
@@ -1550,6 +1586,7 @@ def build_special_product_family_summary(audit_df: pd.DataFrame, month_label: st
                 detail[col] = 0.0
             else:
                 detail[col] = pd.to_numeric(detail[col], errors="coerce").fillna(0.0)
+        detail = _normalize_special_product_families(detail)
         summary = detail.groupby("产品族", as_index=False, sort=False, dropna=False)[value_cols].sum()
     else:
         summary = pd.DataFrame(columns=output_cols)
@@ -1575,7 +1612,21 @@ def build_special_product_family_summary(audit_df: pd.DataFrame, month_label: st
     impact_row_idx = len(summary)
     for col in ["产品族", *value_cols]:
         summary.loc[impact_row_idx, col] = impact.get(col)
-    return summary.reindex(columns=["产品族", *value_cols])
+    summary = summary.reindex(columns=["产品族", *value_cols])
+    if not audit_df.empty:
+        excluded = audit_df[audit_df["是否纳入综合影响"].astype(str).str.strip() != "是"].copy()
+        if not excluded.empty:
+            summary['数据状态'] = '完整物料'
+            missing = []
+            for _, row in excluded.iterrows():
+                family = str(row.get('产品族') or row.get('修行后原料') or '').replace('无抗', '可溯源')
+                missing.append({'产品族': family, **{c: None for c in value_cols},
+                                '数据状态': row.get('未纳入原因') or '数据不完整，详见特殊核对'})
+            summary = pd.concat([summary, pd.DataFrame(missing)], ignore_index=True)
+            summary.loc[summary['产品族'].eq('合计'), value_cols] = float('nan')
+            summary.loc[summary['产品族'].eq('合计'), '数据状态'] = '部分物料缺数据，完整累计暂不可用'
+            summary.loc[summary['产品族'].eq('影响'), value_cols] = float('nan')
+    return summary
 
 
 def _as_workbook_source(source):
@@ -2080,6 +2131,18 @@ def _extract_total_impact_rows_uncached(source, kind: str):
         }
         for key, col in metric_cols.items():
             row[key] = to_num(ws.cell(row_idx, col).value) if col else None
+        # 源表明确标记新增时，空白影响代表没有可比基期，不能用旧对照或Q值补回。
+        block_start = current_row or anchor_row
+        no_baseline = any(
+            "新增无基期" in str(ws.cell(r, c).value or "")
+            for r in range(block_start, row_idx + 1)
+            for c in range(1, (type_col or 4) + 2)
+        )
+        if no_baseline:
+            row.update({key: 0.0 for key in TOTAL_IMPACT_METRIC_KEYS})
+            row.update({"半成品原料成本": 0.0, "行情影响": 0.0, "新增无基期": True})
+            out.append(row)
+            continue
         if kind != "特殊" and current_row and previous_row:
             row = _fill_missing_total_metrics(
                 row,
@@ -2319,7 +2382,9 @@ def _resolve_market_impact_value(market_payload: dict | None, month_qty=None, q_
 
 def _calc_market_gap(kind: str, price_impact, market_map: dict, mat, month_qty, q_qty, impact_row):
     price_gap = to_num(price_impact) or 0.0
-    if impact_row is not None and "行情影响" in impact_row:
+    if impact_row is not None and impact_row.get("新增无基期"):
+        return 0.0
+    if impact_row is not None and "行情影响" in impact_row and not impact_row.get("校准来源"):
         explicit_market = to_num(impact_row.get("行情影响"))
         if explicit_market is not None:
             return explicit_market
@@ -2520,7 +2585,7 @@ def _rename_q_avg_qty_column(df, quarter_label, baseline_label=None):
     out = df.copy()
     source_col = f"{quarter_label}月均产量"
     target_label = baseline_label or quarter_label
-    target_col = f"{target_label}月均产量"
+    target_col = f"{target_label}评价产量"
     if source_col != target_col and source_col in out.columns and target_col not in out.columns:
         out = out.rename(columns={source_col: target_col})
     return out
@@ -2528,9 +2593,6 @@ def _rename_q_avg_qty_column(df, quarter_label, baseline_label=None):
 
 def _prepare_detail_export_df(df, quarter_label, baseline_label, market_col: str, kind_label: str):
     out = _rename_q_avg_qty_column(df, quarter_label, baseline_label)
-    if "半成品总成本" in out.columns and market_col in out.columns:
-        out = out.copy()
-        out["半成品总成本"] = out[market_col]
     if str(kind_label).strip() not in ("腿肉", "胸肉"):
         return out
 
@@ -2561,7 +2623,7 @@ def present_s1(df, month_label, quarter_label, baseline_label=None):
         return out
     out = out.copy().astype(object)
     market_col = "行情差异" if "行情差异" in out.columns else "行情影响"
-    q_qty_col = f"{baseline_label or quarter_label}月均产量"
+    q_qty_col = f"{baseline_label or quarter_label}评价产量"
     val_cols = [
         "原料采购单价影响",
         market_col,
@@ -2801,8 +2863,10 @@ def _apply_output_layout(wb):
 def write_audit_summary_sheet(writer, sheet_name, audit_df, summary_df):
     # 右侧摘要起始列尽量对齐目标模板（W列），同时为左侧核对表保留间隔
     summary_startcol = max(22, len(audit_df.columns) + 2)  # 0-based
-    audit_df.to_excel(writer, index=False, sheet_name=sheet_name, startrow=0, startcol=0)
-    summary_df.to_excel(writer, index=False, sheet_name=sheet_name, startrow=0, startcol=summary_startcol)
+    _excel_safe_export_df(audit_df).to_excel(writer, index=False, sheet_name=sheet_name, startrow=0, startcol=0)
+    _excel_safe_export_df(summary_df).to_excel(
+        writer, index=False, sheet_name=sheet_name, startrow=0, startcol=summary_startcol
+    )
     ws = writer.book[sheet_name]
     style_audit_sheet(ws, header_row=1, start_col=1, data_rows=len(audit_df), data_cols=len(audit_df.columns))
     style_summary_sheet(
@@ -2951,7 +3015,7 @@ def _export_cell_number_format(header_text: str, pct_cols=None):
     if not header_text:
         return None
     if header_text in pct_cols:
-        return "0%"
+        return "0%;-0%;0%"
     if header_key in text_header_keys:
         return None
     if header_key == "耗用单价":
@@ -3029,9 +3093,18 @@ def _style_export_sheet(ws, header_row: int = 1, freeze_cell=None, pct_cols=None
     _apply_borders(ws, min_row=1, max_row=ws.max_row, min_col=1, max_col=ws.max_column)
 
 
+def _excel_safe_export_df(df: pd.DataFrame) -> pd.DataFrame:
+    safe = df.copy()
+    for column in safe.columns:
+        safe[column] = safe[column].map(
+            lambda value: f"'{value}" if isinstance(value, str) and value.startswith("=") else value
+        )
+    return safe
+
+
 def write_export_sheet(writer, sheet_name: str, df: pd.DataFrame, title: str | None = None, pct_cols=None):
     startrow = 2 if title else 0
-    df.to_excel(writer, index=False, sheet_name=sheet_name, startrow=startrow)
+    _excel_safe_export_df(df).to_excel(writer, index=False, sheet_name=sheet_name, startrow=startrow)
     ws = writer.book[sheet_name]
     if title:
         ws["A1"] = title
@@ -3206,8 +3279,10 @@ def export_calculated_workbook(
     if special_audit is None:
         special_audit = build_audit_detail(special_records, month_label, quarter_label, "特殊")
         special_audit = special_audit.rename(columns={"行情影响": "行情差异"})
+    special_audit = _normalize_special_product_families(special_audit)
     if special_s1 is None:
         special_s1 = build_special_product_family_summary(special_audit, month_label, quarter_label)
+    special_s1 = _normalize_special_product_families(special_s1)
     leg_detail, leg_market_col = _build_kind_detail_df(leg_audit, month_label, quarter_label)
     bre_detail, bre_market_col = _build_kind_detail_df(bre_audit, month_label, quarter_label)
     other_detail, other_market_col = _build_kind_detail_df(other_audit, month_label, quarter_label)
@@ -3245,6 +3320,7 @@ def export_calculated_workbook(
         kind="腿肉",
         material_spec_profile=material_spec_profile,
     )
+    leg_month_spec = _apply_leg_reference_amounts(leg_records, leg_month_spec, material_spec_profile)
     bre_month_spec, bre_q_spec = _build_spec_amounts(
         bre_records,
         _bre_spec_group,
@@ -3260,7 +3336,7 @@ def export_calculated_workbook(
     leg_plant_amount_df = _build_spec_amount_export_df(
         leg_month_spec,
         leg_q_spec,
-        _spec_headers_for_export("腿肉", material_spec_profile),
+        [*_spec_headers_for_export("腿肉", material_spec_profile), "80g"],
         _plant_slots_for_kind("\u817f\u8089"),
         month_label,
         baseline_label,
@@ -3348,6 +3424,7 @@ def export_calculated_workbook(
             "胸肉",
             "其他",
             "特殊",
+            "特殊核对",
             f"腿肉占比-{month_label}",
             f"胸肉占比-{month_label}",
             f"其他占比-{month_label}",
@@ -3370,7 +3447,7 @@ def _input_name(source):
 def _display_baseline_label(q_files, quarter_label: str) -> str:
     names = " ".join(_input_name(f) for f in q_files)
     if "25Q2-Q4" in names or "Q2-Q4" in names or "25年" in names:
-        return "25年"
+        return "2025年4—12月" if "Q2-Q4" in names else "25年"
     return quarter_label
 
 
@@ -3693,8 +3770,9 @@ def _attach_reference_impacts(record: dict, material_spec_profile, kind: str):
         record.get("plant", ""),
         rows,
     )
-    record["authoritative_impact_map"] = impact_map
-    record["reference_period_qty_zero"] = bool(impact_map)
+    record["reference_impact_map"] = impact_map
+    record.pop("authoritative_impact_map", None)
+    record.pop("reference_period_qty_zero", None)
     family_map = dict(record.get("product_family_map") or {})
     for mat, impact in impact_map.items():
         family = _norm_text(impact.get("产品族"))
@@ -3702,6 +3780,13 @@ def _attach_reference_impacts(record: dict, material_spec_profile, kind: str):
             family_map[mat] = family
     record["product_family_map"] = family_map
     return record
+
+
+def _normalize_material_spec_label(kind: str, spec_text: str) -> str:
+    spec = str(spec_text or "").strip()
+    if kind == "胸肉" and _norm_header_key(spec) == "260g":
+        return "260g以上"
+    return spec
 
 
 def _load_material_spec_profile(source):
@@ -3740,7 +3825,7 @@ def _load_material_spec_profile(source):
         if kind not in supported_kinds:
             continue
         raw_code = norm_code(row.get(c_code))
-        spec = str(row.get(c_spec) or "").strip()
+        spec = _normalize_material_spec_label(kind, row.get(c_spec))
         if not raw_code or not spec:
             continue
         desc = "" if c_desc is None or pd.isna(row.get(c_desc)) else str(row.get(c_desc)).strip()
@@ -3760,7 +3845,60 @@ def _load_material_spec_profile(source):
         "lookup": lookup,
         "headers": headers,
         "reference_impacts": _load_reference_impact_profile(source),
+        "leg_reference_current_amounts": _load_leg_reference_current_amounts(source),
     }
+
+
+def _load_leg_reference_current_amounts(source):
+    if source is None:
+        return {}
+
+    stream = io.BytesIO(source.getvalue()) if hasattr(source, "getvalue") else source
+    wb = load_workbook(stream, read_only=True, data_only=True)
+    sheet_names = [
+        name for name in wb.sheetnames
+        if str(name).startswith("腿肉分工厂-") and "底表" not in str(name)
+    ]
+    if not sheet_names:
+        return {}
+
+    ws = wb[sheet_names[0]]
+    header_row = None
+    header_by_col = {}
+    for row_idx in range(1, min(ws.max_row, 20) + 1):
+        current = {
+            col_idx: str(ws.cell(row_idx, col_idx).value).strip()
+            for col_idx in range(1, ws.max_column + 1)
+            if ws.cell(row_idx, col_idx).value is not None
+        }
+        normalized = {_norm_header_key(value) for value in current.values()}
+        if "工厂" in normalized and "合计" in normalized:
+            header_row = row_idx
+            header_by_col = current
+            break
+    if header_row is None:
+        return {}
+
+    plant_col = next(
+        (col for col, value in header_by_col.items() if _norm_header_key(value) == "工厂"),
+        None,
+    )
+    if plant_col is None:
+        return {}
+
+    amounts = {}
+    for row_idx in range(header_row + 1, ws.max_row + 1):
+        plant = str(ws.cell(row_idx, plant_col).value or "").strip().upper()
+        if plant not in LEG_REFERENCE_CURRENT_PLANTS:
+            continue
+        values = defaultdict(float)
+        for col_idx, raw_header in header_by_col.items():
+            header = _leg_spec_group(str(raw_header or ""), "")
+            if header:
+                values[header] += _safe_float(ws.cell(row_idx, col_idx).value)
+        if values:
+            amounts[plant] = dict(values)
+    return amounts
 
 
 
@@ -3794,7 +3932,7 @@ def _filter_parts_by_material_spec(kind: str, parts, material_spec_profile=None)
 
     return filtered, matched_mats
 
-def _load_market_price_profile(source):
+def _load_market_price_profile(source, period=None, require_period=False):
     if source is None:
         return {"df": pd.DataFrame(columns=MARKET_PRICE_TEMPLATE_COLUMNS), "lookup": {}}
 
@@ -3816,11 +3954,15 @@ def _load_market_price_profile(source):
             return cols[fallback]
         return None
 
+    df = filter_period_rows(df, period, require_period)
     c_plant = pick_col("工厂", fallback=0)
     c_kind = pick_col("分类", fallback=1)
     c_scope = pick_col("适用范围", "价格类型")
     c_current = pick_col("当前行情价", "当前价格", "当前价", fallback=4 if c_scope is not None else 2)
     c_previous = pick_col("基期行情价", "基期价格", "基期价", fallback=3)
+    key_columns = [c for c in (c_plant, c_kind, c_scope) if c is not None]
+    if key_columns and df.duplicated(key_columns).any():
+        raise ValueError("行情表存在同厂同分类同适用范围的重复价格")
 
     rows = []
     lookup = {}
@@ -3838,6 +3980,8 @@ def _load_market_price_profile(source):
         if current_pre is None and previous_pre is None:
             continue
         payload = {"current_pre": current_pre, "previous_pre": previous_pre, "适用范围": scope}
+        if (plant, kind, scope) in lookup:
+            raise ValueError(f"行情表同期间重复价格：{plant}/{kind}/{scope}")
         lookup[(plant, kind, scope)] = payload
         rows.append(
             {
@@ -3855,7 +3999,43 @@ def _load_market_price_profile(source):
     return {"df": clean_df, "lookup": lookup}
 
 
-def _load_factory_material_comparison_profile(source):
+def _parse_factory_comparison_part_rows(ws):
+    header = {
+        _norm_header_key(cell.value): cell.column
+        for cell in next(ws.iter_rows(min_row=1, max_row=1))
+        if _norm_header_key(cell.value)
+    }
+    required = ("物料号", "原料号", "原料描述", "实际数量")
+    if any(name not in header for name in required):
+        return []
+
+    rows = []
+    current_mat = ""
+    max_col = max(header[name] for name in required)
+    for values in ws.iter_rows(min_row=2, max_col=max_col, values_only=True):
+        mat = norm_code(values[header["物料号"] - 1])
+        if mat:
+            current_mat = mat
+        raw_code = norm_code(values[header["原料号"] - 1])
+        raw_desc_value = values[header["原料描述"] - 1]
+        raw_desc = "" if raw_desc_value is None else str(raw_desc_value).strip()
+        qty = to_num(values[header["实际数量"] - 1])
+        if not current_mat or not raw_code or qty is None or qty <= 0:
+            continue
+        rows.append(
+            {
+                "修行后原料": current_mat,
+                "原料号": raw_code,
+                "原料描述": raw_desc,
+                "数量": qty,
+                "鲜冻": "冻品" if "冻品" in raw_desc else ("鲜品" if "鲜品" in raw_desc else ""),
+                "辅助": None,
+            }
+        )
+    return rows
+
+
+def _load_factory_material_comparison_profile(source, *, include_part_rows=True):
     if source is None:
         raise ValueError("请上传各厂原料比较表。")
 
@@ -3886,7 +4066,21 @@ def _load_factory_material_comparison_profile(source):
         locations = "、".join(f"汇总!{coord}" for coord in invalid_cells)
         raise ValueError(f"各厂原料比较表缺少有效数值：{locations}。请上传最新模板的原料比较表。")
 
-    return {"sheet_name": ws.title, **values, "warnings": []}
+    part_rows_by_plant = {}
+    if include_part_rows:
+        for sheet_name, plant in FACTORY_COMPARISON_DETAIL_SHEETS.items():
+            if sheet_name not in wb.sheetnames:
+                continue
+            rows = _parse_factory_comparison_part_rows(wb[sheet_name])
+            if rows:
+                part_rows_by_plant[plant] = rows
+
+    return {
+        "sheet_name": ws.title,
+        **values,
+        "part_rows_by_plant": part_rows_by_plant,
+        "warnings": [],
+    }
 
 
 def _market_price_override_for(plant_code: str, kind: str, market_price_profile=None, scope: str = "普通"):
@@ -4012,6 +4206,10 @@ def _build_override_market_impact_map(
 
 
 def _resolve_spec_bucket(kind: str, raw_code: str, spec_text: str, raw_desc: str, spec_group_fn, material_spec_profile=None):
+    if kind == "腿肉":
+        desc_spec = spec_group_fn("", raw_desc)
+        if desc_spec:
+            return desc_spec
     if material_spec_profile:
         kind_lookup = (material_spec_profile.get("lookup") or {}).get(kind, {})
         mapped_spec = str(kind_lookup.get(raw_code) or "").strip()
@@ -4023,6 +4221,8 @@ def _resolve_spec_bucket(kind: str, raw_code: str, spec_text: str, raw_desc: str
 
 def _spec_headers_for_export(kind: str, material_spec_profile=None):
     base_headers = _spec_headers_for_kind(kind)
+    if kind == "腿肉":
+        return base_headers
     if not material_spec_profile:
         return base_headers
 
@@ -4036,15 +4236,18 @@ def _spec_headers_for_export(kind: str, material_spec_profile=None):
 
     extras = [header for header in resolved_headers if header not in base_headers]
     result = list(base_headers) + extras
-    if kind == "腿肉":
-        result = [h for h in result if h != "80g"]
     return result
 
 def _build_material_spec_df(leg_records, bre_records, other_records=None, material_spec_profile=None):
     if material_spec_profile:
         profile_df = material_spec_profile.get("df")
         if isinstance(profile_df, pd.DataFrame):
-            return profile_df.copy()
+            result = profile_df.copy()
+            result["规格"] = [
+                _normalize_material_spec_label(kind, spec)
+                for kind, spec in zip(result["分类"], result["规格"])
+            ]
+            return result
         return pd.DataFrame(columns=["分类", "物料号", "原料描述", "规格"])
 
     rows = []
@@ -4063,7 +4266,7 @@ def _build_material_spec_df(leg_records, bre_records, other_records=None, materi
                     "分类": kind,
                     "物料号": raw_code,
                     "原料描述": desc_map.get(raw_code, ""),
-                    "规格": _base_spec_text(spec) or str(spec or "").strip(),
+                    "规格": _normalize_material_spec_label(kind, _base_spec_text(spec) or spec),
                 }
             )
     if not rows:
@@ -4147,9 +4350,6 @@ def _build_spec_amount_export_df(
     append_period(baseline_label, q_amounts)
 
     df = pd.DataFrame(rows, columns=columns)
-    num_cols = [*headers, "合计"]
-    for col in num_cols:
-        df[col] = df[col].map(lambda v: round(v, 3) if isinstance(v, (int, float)) and pd.notna(v) else v)
     return df
 
 
@@ -4163,28 +4363,30 @@ def _spec_group_fn_for_kind(kind: str):
 
 def _spec_headers_for_kind(kind: str):
     if kind == "腿肉":
-        return ["无规格", "110G", "120g以上", "120-170g", "170-220", "200-300"]
+        return ["无规格", "110G", "120g以上", "120-170g", "170-220"]
     if kind == "胸肉":
-        return ["无规格", "120G以上", "200g", "220g以上", "260g", "170-220g", "220-260g", "200-300", "220-300", "260-300g", "300g"]
+        return ["无规格", "120G以上", "180g以上", "200g", "220g以上", "260g以上", "170-220g", "220-260g", "200-300", "220-300", "260-300g", "300g"]
     return ["无规格"]
 
 
 def _plant_slots_for_kind(kind: str):
     if kind == "腿肉":
-        return ["BB1", "BB2", "LY", "DL"]
+        return ["BB2", "BB1", "LY", "DL"]
     if kind == "胸肉":
-        return ["BB1", "BB2", "TJ", "LY", "YZ"]
+        return ["BB1", "BB2", "TJ", "LY", "YZ", "DL"]
     return ["BB1", "BB2", "TJ", "LY", "YZ", "DL"]
 
 
 def _leg_spec_group(spec_text: str, raw_desc: str = ""):
-    base = _norm_header_key(_base_spec_text(spec_text) or raw_desc)
+    base = _norm_header_key(_base_spec_text(spec_text)) if str(spec_text or "").strip() else _norm_header_key(raw_desc)
     if not base:
         return None
     if "无规格" in base:
         return "无规格"
     if "80g" in base:
         return "80g"
+    if "150g" in base:
+        return "150g以上"
     if "110g" in base:
         return "110G"
     if "120-170" in base:
@@ -4214,10 +4416,12 @@ def _bre_spec_group(spec_text: str, raw_desc: str = ""):
         return "260-300g"
     if "200-300" in base:
         return "200-300"
+    if "180g" in base:
+        return "180g以上"
     if "300g" in base:
         return "300g"
     if "260g" in base:
-        return "260g"
+        return "260g以上"
     if "220g" in base:
         return "220g以上"
     if "200g" in base:
@@ -4245,8 +4449,6 @@ def _build_spec_amounts(records, spec_group_fn, *, kind=None, material_spec_prof
         code_to_spec = rec.get("code_to_spec") or {}
         for bucket, source in ((month_amounts, rec.get("month_part_rows") or []), (q_amounts, rec.get("q_part_rows") or [])):
             for part in source:
-                if kind == "腿肉" and _is_80g_part(part, code_to_spec, material_spec_profile):
-                    continue
                 raw_code = norm_code(part.get("原料号"))
                 spec_text = code_to_spec.get(raw_code, "")
                 header = _resolve_spec_bucket(
@@ -4276,13 +4478,95 @@ def _build_spec_amounts(records, spec_group_fn, *, kind=None, material_spec_prof
 
 
 
-def _ratio_from_amounts(amount_map, headers):
+def _ratio_from_amounts(
+    amount_map,
+    headers,
+    excluded_headers=(),
+    *,
+    include_unlisted_in_denominator=False,
+    total_from_visible=False,
+):
     out = {}
+    excluded_headers = set(excluded_headers)
     for plant, values in amount_map.items():
-        total = sum(values.get(header, 0.0) for header in headers)
+        if include_unlisted_in_denominator or excluded_headers:
+            total = sum(values.values()) - sum(values.get(header, 0.0) for header in excluded_headers)
+        else:
+            total = sum(values.get(header, 0.0) for header in headers)
         ratios = {header: (values.get(header, 0.0) / total if total else 0.0) for header in headers}
-        ratios["合计"] = 1.0 if total else 0.0
+        visible_total = sum(values.get(header, 0.0) for header in headers)
+        ratios["合计"] = (visible_total / total if total_from_visible else 1.0) if total else 0.0
         out[plant] = ratios
+    return out
+
+
+LEG_REFERENCE_CURRENT_PLANTS = frozenset({"LY"})
+LEG_BASELINE_EXCLUDED_PLANTS = frozenset({"DL"})
+
+
+def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
+    month_ratios = _ratio_from_amounts(
+        month_amounts,
+        headers,
+        excluded_headers=("80g",),
+        include_unlisted_in_denominator=True,
+    )
+    q_ratios = _ratio_from_amounts(
+        q_amounts,
+        headers,
+        excluded_headers=("80g",),
+        include_unlisted_in_denominator=True,
+        total_from_visible=True,
+    )
+    for plant in LEG_BASELINE_EXCLUDED_PLANTS:
+        q_ratios[plant] = {**{header: 0.0 for header in headers}, "合计": 0.0}
+
+    total_month = defaultdict(float)
+    total_q = defaultdict(float)
+    for plant, values in month_amounts.items():
+        if plant == "合计":
+            continue
+        for header, value in values.items():
+            total_month[header] += _safe_float(value)
+    for plant, values in q_amounts.items():
+        if plant == "合计" or plant in LEG_BASELINE_EXCLUDED_PLANTS:
+            continue
+        for header, value in values.items():
+            total_q[header] += _safe_float(value)
+
+    month_ratios["合计"] = _ratio_from_amounts(
+        {"合计": total_month},
+        headers,
+        excluded_headers=("80g",),
+        include_unlisted_in_denominator=True,
+    )["合计"]
+    q_ratios["合计"] = _ratio_from_amounts(
+        {"合计": total_q},
+        headers,
+        excluded_headers=("80g",),
+        include_unlisted_in_denominator=True,
+        total_from_visible=True,
+    )["合计"]
+    return month_ratios, q_ratios
+
+
+def _apply_leg_reference_amounts(records, month_amounts: dict, material_spec_profile=None):
+    reference_amounts = (material_spec_profile or {}).get("leg_reference_current_amounts") or {}
+    if not reference_amounts:
+        return month_amounts
+
+    out = {plant: dict(values) for plant, values in month_amounts.items() if plant != "合计"}
+    record_plants = {str(record.get("plant") or "").strip() for record in records}
+    for plant in LEG_REFERENCE_CURRENT_PLANTS & record_plants:
+        values = reference_amounts.get(plant)
+        if values:
+            out[plant] = dict(values)
+
+    total = defaultdict(float)
+    for values in out.values():
+        for header, value in values.items():
+            total[header] += _safe_float(value)
+    out["合计"] = dict(total)
     return out
 
 
@@ -4332,9 +4616,14 @@ def _ratio_tuple(values: dict):
 
 
 def _diff_ratio(month_ratio, q_ratio):
+    """占比差异统一为当月减基期（Q4），单侧缺失表示无可比基期，差异留空。"""
+    month_ratio = None if pd.isna(month_ratio) else month_ratio
+    q_ratio = None if pd.isna(q_ratio) else q_ratio
     if month_ratio is None and q_ratio is None:
         return None
-    return (month_ratio or 0.0) - (q_ratio or 0.0)
+    if month_ratio is None or q_ratio is None:
+        return None
+    return month_ratio - q_ratio
 
 
 def _fill_kind_sheet(
@@ -4469,6 +4758,7 @@ def _write_ratio_compare_rows(
         ws[f"{col}{start_row}"] = month_value
         ws[f"{col}{start_row + 1}"] = q_value
         ws[f"{col}{start_row + 2}"] = _diff_ratio(month_value, q_value)
+        ws[f"{col}{start_row + 2}"].number_format = "0%;-0%;0%"
 
 
 def _write_spec_compare_rows(
@@ -4488,16 +4778,18 @@ def _write_spec_compare_rows(
     ws[f"{plant_col}{start_row}"] = plant
     ws[f"{label_col}{start_row}"] = month_label_text
     ws[f"{label_col}{start_row + 1}"] = baseline_label
-    ws[f"{label_col}{start_row + 2}"] = "差异"
+    ws[f"{label_col}{start_row + 2}"] = f"{month_label_text}-{baseline_label}"
     for col_idx, header in enumerate(headers, start=value_start_col):
         month_value = month_ratio.get(header)
         q_value = q_ratio.get(header)
         ws.cell(start_row, col_idx).value = month_value
         ws.cell(start_row + 1, col_idx).value = q_value
         ws.cell(start_row + 2, col_idx).value = _diff_ratio(month_value, q_value)
+        ws.cell(start_row + 2, col_idx).number_format = "0%;-0%;0%"
     ws[f"{total_col}{start_row}"] = month_ratio.get("合计")
     ws[f"{total_col}{start_row + 1}"] = q_ratio.get("合计")
     ws[f"{total_col}{start_row + 2}"] = _diff_ratio(month_ratio.get("合计"), q_ratio.get("合计"))
+    ws[f"{total_col}{start_row + 2}"].number_format = "0%;-0%;0%"
 
 
 def _fill_leg_ratio_sheet(ws, part_df: pd.DataFrame, month_amounts: dict, q_amounts: dict, month_label: str, baseline_label: str):
@@ -4587,15 +4879,26 @@ def _fill_bre_ratio_sheet(ws, part_df: pd.DataFrame, month_amounts: dict, q_amou
 
 
 def _fill_leg_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, month_label: str, baseline_label: str):
-    headers = ["无规格", "110G", "120g以上", "120-170g", "170-220", "200-300"]
-    plant_slots = ["BB1", "BB2", "LY", "DL", "合计"]
-    month_ratios = _ratio_from_amounts(month_spec_amounts, headers)
-    q_ratios = _ratio_from_amounts(q_spec_amounts, headers)
+    headers = _spec_headers_for_kind("腿肉")
+    plant_slots = ["BB2", "BB1", "LY", "DL", "合计"]
+    month_ratios, q_ratios = _leg_ratio_maps(month_spec_amounts, q_spec_amounts, headers)
     month_label_text = _month_text(month_label)
 
     _set_cell(ws, "L1", month_label_text)
     _set_cell(ws, "N1", baseline_label)
-    _clear_range(ws, 3, max(ws.max_row, 100), 2, 30)
+    _clear_range(ws, 3, max(ws.max_row, 100), 2, 31)
+
+    for start_col, plant_header, period_header, total_col in (
+        (3, "B2", None, "H2"),
+        (12, "J2", "K2", "Q2"),
+        (21, "S2", "T2", "Z2"),
+    ):
+        ws[plant_header] = "工厂"
+        if period_header:
+            ws[period_header] = "月份"
+        for offset, header in enumerate(headers):
+            ws.cell(2, start_col + offset).value = header
+        ws[total_col] = "合计"
 
     for idx, plant in enumerate(plant_slots, start=3):
         values = month_spec_amounts.get(plant, {})
@@ -4605,24 +4908,28 @@ def _fill_leg_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, mo
             value = _safe_float(values.get(header))
             ws.cell(idx, offset).value = value if value else None
             total += value
-        ws[f"J{idx}"] = total if total else None
+        ws[f"H{idx}"] = total if total else None
 
     for slot_idx, plant in enumerate(plant_slots):
         month_ratio = month_ratios.get(plant, {})
         q_ratio = q_ratios.get(plant, {})
         start = 3 + slot_idx * 3
-        _write_spec_compare_rows(ws, start, "L", "M", 14, "T", headers, plant, month_label_text, baseline_label, month_ratio, q_ratio)
-        _write_spec_compare_rows(ws, start, "V", "W", 24, "AD", headers, plant, month_label_text, baseline_label, month_ratio, q_ratio)
+        _write_spec_compare_rows(ws, start, "J", "K", 12, "Q", headers, plant, month_label_text, baseline_label, month_ratio, q_ratio)
+        _write_spec_compare_rows(ws, start, "S", "T", 21, "Z", headers, plant, month_label_text, baseline_label, month_ratio, q_ratio)
 
 
 def _fill_bre_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, month_label: str, baseline_label: str):
-    headers = ["无规格", "120G以上", "200g", "220g以上", "260g", "170-220g", "220-260g", "200-300", "220-300", "260-300g", "300g"]
+    headers = ["无规格", "120G以上", "200g", "220g以上", "260g以上", "170-220g", "220-260g", "200-300", "220-300", "260-300g", "300g"]
     plant_slots = ["BB1", "BB2", "TJ", "LY", "YZ", "合计"]
     month_ratios = _ratio_from_amounts(month_spec_amounts, headers)
     q_ratios = _ratio_from_amounts(q_spec_amounts, headers)
     month_label_text = _month_text(month_label)
 
     _clear_range(ws, 3, max(ws.max_row, 100), 2, 44)
+    for row in ws.iter_rows(min_row=1, max_row=2):
+        for cell in row:
+            if _norm_header_key(cell.value) == "260g":
+                cell.value = "260g以上"
 
     for idx, plant in enumerate(plant_slots, start=3):
         values = month_spec_amounts.get(plant, {})
@@ -4685,6 +4992,7 @@ def export_template_workbook(
         kind="腿肉",
         material_spec_profile=material_spec_profile,
     )
+    leg_month_spec = _apply_leg_reference_amounts(leg_records, leg_month_spec, material_spec_profile)
     bre_month_spec, bre_q_spec = _build_spec_amounts(
         bre_records,
         _bre_spec_group,
@@ -4724,11 +5032,12 @@ else:
     month_files = st.file_uploader("上传 x月系统成本文件", type=["xlsx"], accept_multiple_files=True)
     q_files = st.file_uploader("上传 Qx系统成本文件", type=["xlsx"], accept_multiple_files=True)
     material_spec_file = st.file_uploader("上传原料规格文件", type=["xlsx"], accept_multiple_files=False)
-    factory_material_file = st.file_uploader("上传各厂原料比较表", type=["xlsx"], accept_multiple_files=False)
+    factory_material_files = st.file_uploader("上传各厂原料比较表（多月时每月一份）", type=["xlsx"], accept_multiple_files=True)
+    factory_material_file = factory_material_files[0] if factory_material_files else None
     market_price_file = st.file_uploader("上传行情价覆盖文件（可选）", type=["xlsx"], accept_multiple_files=False)
 
 
-if month_files and q_files:
+def calculate_period(month_files, q_files, material_spec_file, factory_material_file, market_price_file=None, *, period=None, use_reference_impacts=True, require_market_period=False):
     _clear_source_caches()
     run_started = datetime.now()
     run_timer = perf_counter()
@@ -4749,11 +5058,19 @@ if month_files and q_files:
     try:
         if not SKIP_STREAMLIT_UI:
             st.info("处理中，请等待 1-3 分钟...")
-        month_label = month_from_name(month_files[0].name)
+        period = period or workbook_period(month_files[0])
+        month_label = period_label(period).removesuffix("月")
+        if any(workbook_period(f) != period for f in month_files):
+            raise ValueError("单次计算只能包含一个完整期间")
         quarter_label = quarter_from_files(q_files)
 
-        month_map = {plant_from_name(f.name): f for f in month_files}
-        q_map = {plant_from_name(f.name): f for f in q_files}
+        month_map = {normalize_plant_code(plant_from_name(f.name)): f for f in month_files}
+        q_map = unique_baselines(q_files, lambda name: normalize_plant_code(plant_from_name(name)))
+        if len(month_map) != len(month_files):
+            raise ValueError("同一期间同一工厂重复上传")
+        unmatched = set(month_map) - set(q_map)
+        if unmatched:
+            raise ValueError(f"当期工厂缺少基期文件：{sorted(unmatched)}")
         plants = sorted(set(month_map.keys()) & set(q_map.keys()))
         plant_codes = [normalize_plant_code(p) for p in plants]
         run_meta["month_plant_count"] = len(month_map)
@@ -4768,8 +5085,13 @@ if month_files and q_files:
         if factory_material_file is None:
             raise ValueError("请上传各厂原料比较表，Sheet1成品产成率绩效将按该表计算。")
         material_spec_profile = _load_material_spec_profile(material_spec_file)
-        factory_material_profile = _load_factory_material_comparison_profile(factory_material_file)
-        market_price_profile = _load_market_price_profile(market_price_file)
+        factory_material_profile = _load_factory_material_comparison_profile(
+            factory_material_file,
+            include_part_rows=False,
+        )
+        market_price_profile = _load_market_price_profile(market_price_file, period, require_market_period)
+        if not use_reference_impacts:
+            material_spec_profile["reference_impacts"] = {"lookup": {}, "warnings": []}
         reconciliation_warnings = (
             ((material_spec_profile or {}).get("reference_impacts") or {}).get("warnings") or []
         )
@@ -4788,44 +5110,23 @@ if month_files and q_files:
             plant_code = normalize_plant_code(plant)
             mf, qf = month_map[plant], q_map[plant]
             mx, qx = pd.ExcelFile(mf), pd.ExcelFile(qf)
-
             m_leg_tsc = read_tsc_df(mx, "腿肉")
             m_bre_tsc = read_tsc_df(mx, "胸肉")
             m_other_tsc = read_tsc_df(mx, "其他")
             m_special_tsc = read_tsc_df(mx, "特殊")
-            m_full_wing_tsc = (
-                read_sheet_safe(mx, "其他-全翅TSC", score_fn=_score_tsc_columns)
-                if "其他-全翅TSC" in mx.sheet_names
-                else None
-            )
             q_leg_tsc = read_tsc_df(qx, "腿肉")
             q_bre_tsc = read_tsc_df(qx, "胸肉")
             q_other_tsc = read_tsc_df(qx, "其他")
             q_special_tsc = read_tsc_df(qx, "特殊")
-            q_full_wing_tsc = (
-                read_sheet_safe(qx, "其他-全翅TSC", score_fn=_score_tsc_columns)
-                if "其他-全翅TSC" in qx.sheet_names
-                else None
-            )
 
             m_leg_part = read_part_df(mx, "腿肉")
             m_bre_part = read_part_df(mx, "胸肉")
             m_other_part = read_part_df(mx, "其他")
             m_special_part = read_part_df(mx, "特殊")
-            m_full_wing_part = (
-                read_sheet_safe(mx, "其他-全翅", score_fn=_score_part_columns)
-                if "其他-全翅" in mx.sheet_names
-                else None
-            )
             q_leg_part = read_part_df(qx, "腿肉")
             q_bre_part = read_part_df(qx, "胸肉")
             q_other_part = read_part_df(qx, "其他")
             q_special_part = read_part_df(qx, "特殊")
-            q_full_wing_part = (
-                read_sheet_safe(qx, "其他-全翅", score_fn=_score_part_columns)
-                if "其他-全翅" in qx.sheet_names
-                else None
-            )
 
             if m_leg_tsc is not None or q_leg_tsc is not None:
                 m_rows_raw, m_map_code = parse_tsc(m_leg_tsc) if m_leg_tsc is not None else ([], {})
@@ -4909,47 +5210,12 @@ if month_files and q_files:
                     }
                 )
 
-            if any(source is not None for source in (m_other_tsc, q_other_tsc, m_full_wing_tsc, q_full_wing_tsc)):
+            if m_other_tsc is not None or q_other_tsc is not None:
                 m_rows_raw, m_map_code = parse_tsc(m_other_tsc) if m_other_tsc is not None else ([], {})
                 q_rows_raw, q_map_code = parse_tsc(q_other_tsc) if q_other_tsc is not None else ([], {})
                 m_total_rows = _extract_total_impact_rows(mf, "其他")
                 m_rows = _replace_impact_rows(m_rows_raw, m_total_rows)
                 q_rows = _replace_impact_rows(q_rows_raw, _extract_total_impact_rows(qf, "其他"))
-                m_full_wing_rows_raw, _ = parse_tsc(m_full_wing_tsc) if m_full_wing_tsc is not None else ([], {})
-                q_full_wing_rows_raw, _ = parse_tsc(q_full_wing_tsc) if q_full_wing_tsc is not None else ([], {})
-                m_full_wing_total_rows = _mark_full_wing_group_rows(
-                    _extract_total_impact_rows(mf, "其他-全翅")
-                )
-                q_full_wing_total_rows = _mark_full_wing_group_rows(
-                    _extract_total_impact_rows(qf, "其他-全翅")
-                )
-                if plant_code == "BB2":
-                    q_full_wing_group_totals = _valid_full_wing_group_total_rows(q_full_wing_total_rows)
-                    if q_full_wing_group_totals:
-                        m_full_wing_total_rows = q_full_wing_group_totals
-                    else:
-                        rebuilt_full_wing = _rebuild_full_wing_group_total(
-                            m_full_wing_rows_raw,
-                            q_full_wing_rows_raw,
-                            quarter_from_name(qf.name),
-                        )
-                        if rebuilt_full_wing is not None:
-                            m_full_wing_total_rows = [rebuilt_full_wing]
-                m_full_wing_rows = _mark_full_wing_group_rows(
-                    _replace_impact_rows(
-                        m_full_wing_rows_raw,
-                        m_full_wing_total_rows,
-                    )
-                )
-                m_total_rows.extend(m_full_wing_total_rows)
-                q_full_wing_rows = _mark_full_wing_group_rows(
-                    _replace_impact_rows(
-                        q_full_wing_rows_raw,
-                        q_full_wing_total_rows,
-                    )
-                )
-                m_rows.extend(m_full_wing_rows)
-                q_rows.extend(q_full_wing_rows)
                 month_rows = m_rows if m_rows else q_rows
                 code_map = dict(m_map_code)
                 code_map.update(q_map_code)
@@ -4964,30 +5230,10 @@ if month_files and q_files:
                 )
                 other_month_parts = parse_part(m_other_part) if m_other_part is not None else parse_part(q_other_part)
                 other_q_parts = parse_part(q_other_part)
-                full_wing_month_parts = parse_part(m_full_wing_part) if m_full_wing_part is not None else []
-                full_wing_q_parts = parse_part(q_full_wing_part) if q_full_wing_part is not None else []
                 other_month_parts, other_month_mats = _filter_parts_by_material_spec("其他", other_month_parts, material_spec_profile)
                 other_q_parts, other_q_mats = _filter_parts_by_material_spec("其他", other_q_parts, material_spec_profile)
-                full_wing_children = _extract_full_wing_child_materials(mf) | _extract_full_wing_child_materials(qf)
-                other_month_parts = [
-                    part for part in other_month_parts if norm_code(part.get("修行后原料")) not in full_wing_children
-                ]
-                other_q_parts = [
-                    part for part in other_q_parts if norm_code(part.get("修行后原料")) not in full_wing_children
-                ]
-                other_month_mats -= full_wing_children
-                other_q_mats -= full_wing_children
-                other_month_parts.extend(full_wing_month_parts)
-                other_q_parts.extend(full_wing_q_parts)
-                full_wing_group_mats = {
-                    norm_code(row.get("修行后原料"))
-                    for row in m_full_wing_rows + q_full_wing_rows
-                    if _is_group_level_row(row)
-                }
-                other_allowed_mats = other_month_mats | other_q_mats | full_wing_group_mats
+                other_allowed_mats = other_month_mats | other_q_mats
                 other_product_family_map = _extract_product_family_map(qf, "其他")
-                for group_mat in full_wing_group_mats:
-                    other_product_family_map[group_mat] = "全翅分割"
                 other_records.append(
                     {
                         "plant": plant_code,
@@ -5047,8 +5293,8 @@ if month_files and q_files:
                     "calculation_kind_map": special_market_categories,
                     "month_total_impact_map": _index_total_impact_rows(m_total_rows),
                 }
-                if _is_complete_special_record(special_record, quarter_label):
-                    special_records.append(special_record)
+                # Keep all source materials; completeness is assessed per material in the audit.
+                special_records.append(special_record)
 
         for record_kind, records in (
             ("腿肉", leg_records),
@@ -5153,6 +5399,13 @@ if month_files and q_files:
             st.dataframe(_center_display(present_s1(other_s1, month_label, quarter_label, baseline_label)), width="stretch")
         with t4:
             st.dataframe(_center_display(present_s1(special_s1, month_label, quarter_label, baseline_label)), width="stretch")
+            if not special_audit.empty:
+                excluded = special_audit[special_audit["是否纳入综合影响"] != "是"]
+                if not excluded.empty:
+                    st.warning("部分特殊物料数据不完整，已保留核对明细；缺失项不会当作零绩效。")
+                    st.dataframe(excluded, width="stretch")
+            elif not special_records:
+                st.info("当期系统成本未识别到特殊物料，请检查原料清单的特殊分类及特殊明细/TSC。")
         with t5:
             st.dataframe(_center_display(leg_ratio_view), width="stretch")
         with t6:
@@ -5193,7 +5446,7 @@ if month_files and q_files:
             special_s1=special_s1,
             special_audit=special_audit,
         )
-        out_name = f"鲜冻品占比-{month_label}.xlsx"
+        out_name = f"鲜冻品占比-{period}.xlsx"
         out_bytes = out.getvalue()
 
         st.download_button(
@@ -5220,9 +5473,10 @@ if month_files and q_files:
             append_run_log(run_meta)
         except Exception:
             pass
-        st.error(f"处理失败: {e}")
+        raise
     finally:
         _clear_source_caches()
+    return {key: value for key, value in locals().items() if key in ("period", "out_name", "out_bytes", "leg_audit", "bre_audit", "other_audit", "special_audit", "leg_records", "bre_records", "other_records", "special_records", "material_spec_profile")}
 
 
 
@@ -5243,3 +5497,69 @@ if month_files and q_files:
 
 
 
+
+
+def calculate_batch(month_files, q_files, material_spec_file, comparisons, market_price_file=None):
+    try:
+        grouped = group_system_uploads(month_files, lambda name: normalize_plant_code(plant_from_name(name)))
+        unique_baselines(q_files, lambda name: normalize_plant_code(plant_from_name(name)))
+        comparisons = list(comparisons or [])
+        factory_material_file = comparisons[0] if comparisons else None
+        comparison_map = {}
+        if len(grouped) > 1:
+            for f in comparisons:
+                key = filename_period(f.name)
+                if key is None or key in comparison_map:
+                    raise ValueError("多月原料比较表必须按年月命名，且每月仅一份")
+                comparison_map[key] = f
+            if set(grouped) - set(comparison_map):
+                raise ValueError(f"缺少对应月份的各厂原料比较表：{sorted(set(grouped) - set(comparison_map))}")
+            st.caption("多月处理中，原料规格表只用于规格映射，不复用其中单月校准金额。")
+        results = []
+        for key, files in grouped.items():
+            result = calculate_period(files, q_files, material_spec_file, comparison_map.get(key, factory_material_file), market_price_file,
+                                      period=key, use_reference_impacts=len(grouped) == 1 and '-' not in key, require_market_period=len(grouped) > 1)
+            results.append(result)
+        if len(results) > 1:
+            performance, amounts, specs, manifest = [], [], [], []
+            for result in results:
+                key = result['period']
+                for kind, stem in [('腿肉', 'leg'), ('胸肉', 'bre'), ('其他', 'other'), ('特殊', 'special')]:
+                    audit = result[f'{stem}_audit']
+                    if not audit.empty:
+                        valid = audit.copy()
+                        excluded = valid['是否纳入综合影响'] != '是'
+                        metric_cols = [c for c in valid if c.endswith('影响') or c in ('扣除行情后采购绩效', '行情差异')]
+                        valid.loc[excluded, metric_cols] = float('nan')
+                        valid['分类'] = kind
+                        valid['年月'] = key
+                        performance.append(valid)
+                    current, _ = _build_fresh_frozen_amounts(result[f'{stem}_records'], kind=kind)
+                    for plant, values in current.items():
+                        if plant != '合计':
+                            amounts.append({'年月': key, '分类': kind, '工厂': plant, '冻品耗用量': values['冻品'], '鲜品耗用量': values['鲜品']})
+                    if kind != '特殊':
+                        current_specs, _ = _build_spec_amounts(result[f'{stem}_records'], _spec_group_fn_for_kind(kind), kind=kind, material_spec_profile=result['material_spec_profile'])
+                        for plant, values in current_specs.items():
+                            if plant != '合计':
+                                specs.extend({'年月': key, '分类': kind, '工厂': plant, '规格': spec, '耗用量': qty} for spec, qty in values.items())
+                manifest.extend({'年月': key, '源文件': f.name, '工厂': plant_from_name(f.name)} for f in grouped[key])
+            cumulative = cumulative_performance(performance)
+            ratios = cumulative_ratios(amounts)
+            st.subheader('累计绩效（逐月金额加总）')
+            st.dataframe(cumulative)
+            st.subheader('累计鲜冻品结构（耗用量加权）')
+            st.dataframe(ratios)
+            data = batch_archive([(r['out_name'], r['out_bytes']) for r in results],
+                                 {'累计绩效': cumulative, '累计鲜冻结构': ratios, '累计规格结构': cumulative_spec_ratios(specs), '逐月物料绩效': pd.concat(performance, ignore_index=True) if performance else pd.DataFrame(), '逐月鲜冻量': pd.DataFrame(amounts), '导入清单': pd.DataFrame(manifest)})
+            st.download_button('下载全部月份及累计汇总', data=data, file_name='鲜冻品多月结果.zip', mime='application/zip')
+    except Exception as exc:
+        raise
+    return {'results': results, 'cumulative': locals().get('cumulative'), 'ratios': locals().get('ratios'), 'archive': locals().get('data')}
+
+
+if month_files and q_files:
+    try:
+        calculate_batch(month_files, q_files, material_spec_file, factory_material_files, market_price_file)
+    except Exception as exc:
+        st.error(f'处理失败：{exc}')

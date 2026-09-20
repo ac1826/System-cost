@@ -18,6 +18,17 @@ SPEC.loader.exec_module(APP)
 
 
 class FreshFrozenExportHelperTests(unittest.TestCase):
+    def test_leg_factory_ratios_exclude_80g_from_month_and_baseline_denominators(self):
+        headers = ["无规格", "110G", "120g以上", "120-170g", "170-220"]
+        month = {"BB2": {"80g": 100.0, "无规格": 20.0, "120g以上": 30.0, "120-170g": 40.0, "170-220": 10.0}}
+        baseline = {"BB2": {"80g": 50.0, "无规格": 10.0, "120g以上": 20.0, "120-170g": 30.0, "170-220": 40.0}}
+
+        month_ratios, baseline_ratios = APP._leg_ratio_maps(month, baseline, headers)
+
+        self.assertAlmostEqual(month_ratios["BB2"]["无规格"], 20 / 100)
+        self.assertAlmostEqual(baseline_ratios["BB2"]["无规格"], 10 / 100)
+        self.assertAlmostEqual(sum(baseline_ratios["BB2"][h] for h in headers), 1.0)
+
     def _factory_material_workbook(self, *, include_exact_summary=True, invalid_cell=None):
         buf = io.BytesIO()
         wb = Workbook()
@@ -43,6 +54,10 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
                 ws[coord] = value
             if invalid_cell:
                 ws[invalid_cell] = None
+        detail = wb.create_sheet("BB09")
+        detail.append(["物料号", "原料号", "原料描述", "实际数量"])
+        detail.append(["39000102", "31000011", "鸡带皮上腿肉/120g/鲜品", 1200.0])
+        detail.append([None, "31001357", "鸡去皮大胸/200-300g/冻品", 300.0])
         wb.save(buf)
         buf.seek(0)
         return buf
@@ -56,6 +71,10 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(profile["non_palm_quantity_impact"], 13.012492552013335)
         self.assertAlmostEqual(profile["palm_purchase_performance"], 279.9600030468097)
         self.assertAlmostEqual(profile["non_palm_purchase_performance"], -150.7819150511952)
+        rows = profile["part_rows_by_plant"]["BB1"]
+        self.assertEqual([row["修行后原料"] for row in rows], ["39000102", "39000102"])
+        self.assertEqual([row["数量"] for row in rows], [1200.0, 300.0])
+        self.assertEqual([row["鲜冻"] for row in rows], ["鲜品", "冻品"])
 
     def test_factory_material_profile_requires_exact_summary_sheet(self):
         with self.assertRaisesRegex(ValueError, "名称完全等于.*汇总"):
@@ -418,7 +437,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         wb = load_workbook(output, data_only=True)
         self.assertEqual(wb["\u7279\u6b8a"].sheet_state, "visible")
         for name in ("\u7279\u6b8a\u660e\u7ec6", "\u7279\u6b8a\u4ea7\u54c1\u65cf\u6c47\u603b", "\u7279\u6b8a\u6838\u5bf9", "\u7279\u6b8a\u539f\u6599\u660e\u7ec6"):
-            self.assertEqual(wb[name].sheet_state, "hidden")
+            self.assertEqual(wb[name].sheet_state, "visible" if name == "特殊核对" else "hidden")
         self.assertEqual(wb["Sheet1"]["F12"].value, 0.0)
 
     def test_baseline_actual_rows_prefer_quarter_label_over_25_year_rows(self):
@@ -793,18 +812,16 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
     def test_fill_leg_plant_sheet_preserves_amount_and_diff_sections(self):
         month_spec_amounts = {
-            "BB1": {"80g": 3, "200-300": 2},
-            "BB2": {"无规格": 1},
-            "LY": {"110G": 4},
-            "DL": {},
-            "合计": {"无规格": 1, "80g": 3, "110G": 4, "200-300": 2},
+            "BB2": {"无规格": 2, "120g以上": 7, "120-170g": 43, "170-220": 48},
+            "BB1": {"无规格": 21, "120g以上": 79},
+            "LY": {"120g以上": 7, "120-170g": 4, "170-220": 89},
+            "DL": {"120g以上": 66, "170-220": 34},
         }
         q_spec_amounts = {
-            "BB1": {"80g": 1, "200-300": 4},
-            "BB2": {"无规格": 1, "110G": 1},
-            "LY": {"110G": 2},
-            "DL": {},
-            "合计": {"无规格": 1, "80g": 1, "110G": 3, "200-300": 4},
+            "BB2": {"无规格": 112.382, "110G": 604.517, "120g以上": 5090.851, "120-170g": 2995.8145, "170-220": 2292.326, "200-300": 0.2, "80g": 1304.3077},
+            "BB1": {"无规格": 0.1, "110G": 6.54, "120g以上": 390.82, "120-170g": 12.19, "170-220": 13.56, "80g": 1778.68},
+            "LY": {"110G": 63.76, "120g以上": 3305.53735},
+            "DL": {"110G": 126.14, "120g以上": 733.09},
         }
 
         ws = Workbook().active
@@ -814,36 +831,60 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         self.assertEqual(ws["L1"].value, "3月")
         self.assertEqual(ws["N1"].value, "Q1")
-        self.assertEqual(ws["B3"].value, "BB1")
-        self.assertIsNone(ws["C3"].value)
-        self.assertCellFloat(ws, "D3", 3.0)
-        self.assertCellFloat(ws, "I3", 2.0)
-        self.assertCellFloat(ws, "J3", 5.0)
+        self.assertEqual([ws.cell(2, col).value for col in range(3, 9)], ["无规格", "110G", "120g以上", "120-170g", "170-220", "合计"])
+        self.assertEqual(ws["B3"].value, "BB2")
+        self.assertCellFloat(ws, "C3", 2.0)
+        self.assertCellFloat(ws, "H3", 100.0)
 
-        self.assertEqual(ws["B4"].value, "BB2")
-        self.assertCellFloat(ws, "C4", 1.0)
-        self.assertCellFloat(ws, "J4", 1.0)
+        self.assertEqual(ws["J3"].value, "BB2")
+        self.assertEqual(ws["K3"].value, "3月")
+        self.assertCellFloat(ws, "L3", 0.02)
+        self.assertCellFloat(ws, "Q3", 1.0)
+        self.assertEqual(ws["K4"].value, "Q1")
+        self.assertAlmostEqual(ws["Q4"].value, 11095.8905 / 12400.3982)
+        self.assertEqual(ws["J12"].value, "DL")
+        self.assertEqual(ws["K13"].value, "Q1")
+        self.assertCellFloat(ws, "Q13", 0.0)
+        self.assertCellFloat(ws, "N14", 0.66)
+        self.assertCellFloat(ws, "P14", 0.34)
+        self.assertCellFloat(ws, "Q14", 1.0)
 
-        self.assertEqual(ws["L3"].value, "BB1")
-        self.assertEqual(ws["M3"].value, "3月")
-        self.assertCellFloat(ws, "N3", 0.0)
-        self.assertCellFloat(ws, "O3", 0.6)
-        self.assertCellFloat(ws, "T3", 1.0)
-
-        self.assertEqual(ws["M4"].value, "Q1")
-        self.assertCellFloat(ws, "O4", 0.2)
-        self.assertCellFloat(ws, "T4", 1.0)
-
-        self.assertEqual(ws["M5"].value, "差异")
-        self.assertCellFloat(ws, "O5", 0.4)
-        self.assertCellFloat(ws, "T5", 0.0)
-
-        self.assertEqual(ws["V3"].value, "BB1")
-        self.assertEqual(ws["W3"].value, "3月")
-        self.assertCellFloat(ws, "X3", 0.0)
-        self.assertCellFloat(ws, "Y3", 0.6)
-        self.assertCellFloat(ws, "AD3", 1.0)
+        self.assertEqual(ws["S15"].value, "合计")
+        self.assertEqual(ws["T16"].value, "Q1")
+        self.assertAlmostEqual(ws["Z16"].value, 14888.39785 / 17971.58555)
         self.assertIsNone(ws["AD100"].value)
+
+    def test_leg_headers_are_fixed_and_description_spec_has_priority(self):
+        self.assertEqual(APP._spec_headers_for_export("腿肉", {"headers": {"腿肉": ["150g以上", "200-300"]}}), ["无规格", "110G", "120g以上", "120-170g", "170-220"])
+        profile = {"lookup": {"腿肉": {"A": "120g以上"}}}
+        resolved = APP._resolve_spec_bucket("腿肉", "A", "120g以上", "鸡带皮上腿肉/110g/鲜品", APP._leg_spec_group, profile)
+        self.assertEqual(resolved, "110G")
+
+    def test_leg_reference_amounts_override_ly_and_rebuild_total(self):
+        month = {"BB2": {"无规格": 2}, "LY": {"120g以上": 75}, "合计": {"无规格": 2, "120g以上": 75}}
+        profile = {"leg_reference_current_amounts": {"LY": {"120g以上": 24.182, "120-170g": 15.4029, "170-220": 328.6256}}}
+        result = APP._apply_leg_reference_amounts([{"plant": "BB2"}, {"plant": "LY"}], month, profile)
+        self.assertEqual(result["LY"], profile["leg_reference_current_amounts"]["LY"])
+        self.assertAlmostEqual(result["合计"]["无规格"], 2.0)
+        self.assertAlmostEqual(result["合计"]["170-220"], 328.6256)
+
+    def test_leg_build_kind_uses_visible_columns_and_baseline_80g_denominator(self):
+        records = [{
+            "plant": "BB1", "month_tsc_rows": [], "q_tsc_rows": [], "code_to_spec": {},
+            "month_part_rows": [{"原料号": "A", "原料描述": "鸡腿肉/120g以上", "数量": 100, "鲜冻": "鲜品"}],
+            "q_part_rows": [
+                {"原料号": "A", "原料描述": "鸡腿肉/110g", "数量": 20, "鲜冻": "鲜品"},
+                {"原料号": "B", "原料描述": "鸡腿肉/120g以上", "数量": 60, "鲜冻": "鲜品"},
+                {"原料号": "C", "原料描述": "鸡腿肉/80g", "数量": 20, "鲜冻": "鲜品"},
+            ],
+        }]
+        _, _, plant = APP.build_kind(records, "3", "Q1", "腿肉")
+        self.assertEqual(list(plant.columns), ["工厂", "月份", "无规格", "110G", "120g以上", "120-170g", "170-220", "合计"])
+        bb1_start = plant.index[plant["工厂"].eq("BB1")][0]
+        bb1 = plant.loc[bb1_start:bb1_start + 2]
+        self.assertAlmostEqual(bb1.iloc[1]["110G"], 0.2)
+        self.assertAlmostEqual(bb1.iloc[1]["120g以上"], 0.6)
+        self.assertAlmostEqual(bb1.iloc[1]["合计"], 0.8)
 
     def test_fill_bre_plant_sheet_preserves_amount_and_diff_sections(self):
         month_spec_amounts = {
@@ -884,7 +925,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertCellFloat(ws, "S4", 0.2)
         self.assertCellFloat(ws, "AC4", 1.0)
 
-        self.assertEqual(ws["Q5"].value, "差异")
+        self.assertEqual(ws["Q5"].value, "4月-Q2")
         self.assertCellFloat(ws, "S5", 0.4)
         self.assertCellFloat(ws, "AC5", 0.0)
 
@@ -1073,7 +1114,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(result["半成品总成本"], -26.29545502787471)
         self.assertAlmostEqual(result["行情影响"], -66.56042292114626)
 
-    def test_calibrated_zero_is_not_rebuilt_or_overwritten(self):
+    def test_old_reference_zero_does_not_override_monthly_metrics(self):
         current = {
             "产品族": "鸡米花",
             "修行后原料": "39000134",
@@ -1110,11 +1151,81 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         audit = APP.build_audit_detail([record], "8", "Q4", "胸肉")
         detail, _ = APP._build_kind_detail_df(audit, "8", "Q4")
 
-        self.assertEqual(audit.iloc[0]["修形利用率影响"], 0.0)
+        self.assertEqual(audit.iloc[0]["修形利用率影响"], 2.0)
         self.assertEqual(audit.iloc[0]["行情影响"], 0.0)
         self.assertEqual(audit.iloc[0]["耗用单价"], 10.79)
         self.assertEqual(detail.iloc[0]["耗用单价"], 10.79)
         self.assertEqual(list(detail.columns)[3], "耗用单价")
+
+    def test_tj_monthly_market_survives_old_reference_zero(self):
+        mat = "39000401"
+        current = {
+            "产品族": "脆鸡排", "修行后原料": mat,
+            "使用半成品规格": "鸡大胸排/45-55g/自修形",
+            "行类型": "8月实际单价", "半成品入库量": 68.842,
+        }
+        previous = {**current, "行类型": "Q4实际单价", "半成品入库量": 30.0}
+        monthly = {
+            **current, "行类型": "对半成品成本的影响", "影响口径": "总成本",
+            "修形前原料综合耗用单价": 40.0, "修形利用率": 2.0,
+            "损耗率": 1.0, "半成品修形人工成本": 3.0, "半成品总成本": 46.0,
+        }
+        old = {**monthly, "行情影响": 0.0, "校准来源": "胸肉!36",
+               "权威本月产量": 1.0, "权威基期产量": 0.0}
+        rec = {
+            "plant": "TJ", "month_tsc_rows": [current, monthly], "q_tsc_rows": [previous],
+            "month_total_impact_map": {mat: monthly}, "authoritative_impact_map": {mat: old},
+            "reference_period_qty_zero": True,
+            "market_impact_map": {mat: {"market_unit_impact": 0.479821412343}},
+            "code_to_spec": {}, "month_part_rows": [], "q_part_rows": [],
+        }
+        for kind in ("腿肉", "胸肉", "其他", "特殊"):
+            with self.subTest(kind=kind):
+                audit = APP.build_audit_detail([rec], "8", "Q4", kind)
+                self.assertEqual(audit.iloc[0]["8月产量"], 68.842)
+                self.assertEqual(audit.iloc[0]["Q4月均产量"], 30.0)
+                self.assertEqual(audit.iloc[0]["修形人工成本影响"], 3.0)
+                expected_market = 40.0 if kind == "其他" else 33.03186566851441
+                self.assertAlmostEqual(audit.iloc[0]["行情影响"], expected_market)
+                summary, _, _ = APP.build_kind([rec], "8", "Q4", kind)
+                self.assertAlmostEqual(summary.iloc[0]["综合影响"], 46.0 - expected_market)
+
+    def test_explicit_new_material_zero_is_preserved_for_all_categories(self):
+        zero = {
+            "修行后原料": "39000429", "行类型": "对半成品成本的影响",
+            "影响口径": "总成本", "新增无基期": True, "行情影响": 0.0,
+            **{key: 0.0 for key in APP.TOTAL_IMPACT_METRIC_KEYS},
+        }
+        old = {**zero, "新增无基期": False, "修形前原料综合耗用单价": 8.729466,
+               "半成品总成本": 8.729466}
+        for kind in ("腿肉", "胸肉", "其他", "特殊"):
+            result = APP.resolve_material_impact(kind, {}, {"对半成品成本的影响": [old]},
+                "Q4", authoritative_month_impact=zero)
+            self.assertEqual(result["半成品总成本"], 0.0)
+            self.assertEqual(APP._calc_market_gap(kind, 0, {"39000429": {"market_total_impact": 9}},
+                "39000429", 1, 1, result), 0.0)
+
+    def test_extract_new_material_marker_prevents_blank_impact_rebuild(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "腿肉TSC"
+        ws.append(["产品族", "修行后原料", "使用半成品规格", "行类型", "影响口径",
+            "修形前原料综合耗用单价", "修形利用率", "损耗率", "半成品原料成本",
+            "半成品修形人工成本", "半成品总成本", "半成品入库量"])
+        ws.append(["腿排", "39000429", "58-65g", "8月实际单价", None,
+            9.0, 0.6, 0.02, 10.0, 1.5, 11.5, 0.908])
+        ws.append([None, "39000429", None, "25年实际单价", "新增无基期",
+            0, 0.6, 0, 0, 0, 0, None])
+        ws.append([None, "39000429", None, "对半成品成本的影响", "单位成本"])
+        ws.append([None, "39000429", None, "对半成品成本的影响", "总成本"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        rows = APP._extract_total_impact_rows(buf, "腿肉")
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["新增无基期"])
+        self.assertEqual(rows[0]["半成品入库量"], 0.908)
+        self.assertTrue(all(rows[0][key] == 0 for key in APP.TOTAL_IMPACT_METRIC_KEYS))
 
     def test_full_wing_market_uses_explicit_other_category_value(self):
         impact = {"组级记录": True, "行情影响": -66.56042292114626}
