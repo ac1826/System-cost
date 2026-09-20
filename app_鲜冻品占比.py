@@ -3459,7 +3459,12 @@ def _display_baseline_label(q_files, quarter_label: str) -> str:
 
 
 def _month_text(month_label: str) -> str:
-    return f"{month_label}月"
+    # Labels may come from either the period selector (``2026年1—8``) or
+    # workbook metadata (already ending in ``月``).  Do not append a second
+    # suffix, which produced the visibly incorrect ``...月月`` labels in
+    # exported comparison sheets.
+    text = str(month_label or "").strip()
+    return text if text.endswith("月") else f"{text}月"
 
 
 def _safe_float(value) -> float:
