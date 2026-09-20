@@ -4581,14 +4581,18 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
         {"合计": total_month},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=True,
+        # The standard aggregate row is calculated from the displayed
+        # comparison buckets.  Source-only buckets (150g以上/200-300) remain
+        # available in the detail table but must not dilute the aggregate
+        # comparison denominator.
+        include_unlisted_in_denominator=False,
         total_from_visible=True,
     )["合计"]
     q_ratios["合计"] = _ratio_from_amounts(
         {"合计": total_q},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=True,
+        include_unlisted_in_denominator=False,
         total_from_visible=True,
     )["合计"]
     return month_ratios, q_ratios
@@ -4822,7 +4826,7 @@ def _write_spec_compare_rows(
     ws[f"{plant_col}{start_row}"] = plant
     ws[f"{label_col}{start_row}"] = month_label_text
     ws[f"{label_col}{start_row + 1}"] = baseline_label
-    ws[f"{label_col}{start_row + 2}"] = f"{month_label_text}-{baseline_label}"
+    ws[f"{label_col}{start_row + 2}"] = "差异"
     for col_idx, header in enumerate(headers, start=value_start_col):
         month_value = month_ratio.get(header)
         q_value = q_ratio.get(header)

@@ -877,7 +877,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         self.assertEqual(ws["S15"].value, "合计")
         self.assertEqual(ws["T16"].value, "Q1")
-        self.assertAlmostEqual(ws["Z16"].value, 0.9999872998357675)
+        self.assertAlmostEqual(ws["Z16"].value, 1.0)
         self.assertIsNone(ws["AD100"].value)
 
     def test_leg_headers_are_fixed_and_description_spec_has_priority(self):
