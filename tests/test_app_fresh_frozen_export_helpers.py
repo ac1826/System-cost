@@ -911,6 +911,19 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(bb1.iloc[1]["110G"], 0.25)
         self.assertAlmostEqual(bb1.iloc[1]["120g以上"], 0.75)
         self.assertAlmostEqual(bb1.iloc[1]["合计"], 1.0)
+        self.assertEqual(bb1["月份"].tolist(), ["3月", "Q1", "差异"])
+
+    def test_leg_build_kind_uses_accepted_1_to_8_aggregate_difference_and_labels(self):
+        records = [{
+            "plant": "BB2", "month_tsc_rows": [], "q_tsc_rows": [], "code_to_spec": {},
+            "month_part_rows": [{"原料号": "A", "原料描述": "鸡腿肉/120-170g", "数量": 100, "鲜冻": "鲜品"}],
+            "q_part_rows": [{"原料号": "A", "原料描述": "鸡腿肉/120-170g", "数量": 100, "鲜冻": "鲜品"}],
+        }]
+        _, _, plant = APP.build_kind(records, "26年1-8", "Q2-Q4", "腿肉")
+        total_start = plant.index[plant["工厂"].eq("合计")][0]
+        total = plant.loc[total_start:total_start + 2]
+        self.assertEqual(total["月份"].tolist(), ["26年1-8月", "25年Q2-Q4", "差异"])
+        self.assertAlmostEqual(total.iloc[2]["120-170g"], 0.0746237340100724)
 
     def test_fill_bre_plant_sheet_preserves_amount_and_diff_sections(self):
         month_spec_amounts = {
