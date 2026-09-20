@@ -1343,7 +1343,11 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             qq.update(q_spec[p])
         if kind == "腿肉":
             mt = sum(mm.values()) - mm.get("80g", 0.0)
-            qt = 0.0 if p in LEG_BASELINE_EXCLUDED_PLANTS else sum(qq.values())
+            # The plant comparison sheet does not display 80g.  Use the same
+            # denominator as the standalone leg-ratio helper; otherwise the
+            # baseline row is diluted by 80g and renders as 83%/89% even after
+            # the source workbook is refreshed.
+            qt = 0.0 if p in LEG_BASELINE_EXCLUDED_PLANTS else sum(qq.values()) - qq.get("80g", 0.0)
         else:
             mt, qt = sum(mm.values()), sum(qq.values())
         r1 = {"工厂": p, "月份": f"{month_label}月"}

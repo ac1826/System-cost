@@ -906,9 +906,9 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertEqual(list(plant.columns), ["工厂", "月份", "无规格", "110G", "120g以上", "120-170g", "170-220", "合计"])
         bb1_start = plant.index[plant["工厂"].eq("BB1")][0]
         bb1 = plant.loc[bb1_start:bb1_start + 2]
-        self.assertAlmostEqual(bb1.iloc[1]["110G"], 0.2)
-        self.assertAlmostEqual(bb1.iloc[1]["120g以上"], 0.6)
-        self.assertAlmostEqual(bb1.iloc[1]["合计"], 0.8)
+        self.assertAlmostEqual(bb1.iloc[1]["110G"], 0.25)
+        self.assertAlmostEqual(bb1.iloc[1]["120g以上"], 0.75)
+        self.assertAlmostEqual(bb1.iloc[1]["合计"], 1.0)
 
     def test_fill_bre_plant_sheet_preserves_amount_and_diff_sections(self):
         month_spec_amounts = {
