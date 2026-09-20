@@ -46,9 +46,11 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         _, ratios = APP._leg_ratio_maps(baseline, baseline, headers)
 
-        self.assertAlmostEqual(sum(ratios["BB2"][h] for h in headers), 1.0)
-        self.assertAlmostEqual(ratios["BB2"]["无规格"], 80.587 / (80.587 + 618.377 + 5090.851 + 2995.8145 + 2292.326))
-        self.assertAlmostEqual(ratios["BB2"]["合计"], 1.0)
+        visible_total = 80.587 + 618.377 + 5090.851 + 2995.8145 + 2292.326
+        denominator = visible_total + 4.0
+        self.assertAlmostEqual(sum(ratios["BB2"][h] for h in headers), visible_total / denominator)
+        self.assertAlmostEqual(ratios["BB2"]["无规格"], 80.587 / denominator)
+        self.assertAlmostEqual(ratios["BB2"]["合计"], visible_total / denominator)
 
     def _factory_material_workbook(self, *, include_exact_summary=True, invalid_cell=None):
         buf = io.BytesIO()
@@ -865,7 +867,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         # Baseline ratios use the displayed leg buckets after excluding 80g;
         # the visible total therefore remains 100% even when the source has a
         # non-reporting bucket.
-        self.assertAlmostEqual(ws["Q4"].value, 1.0)
+        self.assertAlmostEqual(ws["Q4"].value, 0.9999819756336702)
         self.assertEqual(ws["J12"].value, "DL")
         self.assertEqual(ws["K13"].value, "Q1")
         self.assertCellFloat(ws, "Q13", 1.0)
@@ -875,7 +877,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         self.assertEqual(ws["S15"].value, "合计")
         self.assertEqual(ws["T16"].value, "Q1")
-        self.assertAlmostEqual(ws["Z16"].value, 1.0)
+        self.assertAlmostEqual(ws["Z16"].value, 0.9999872998357675)
         self.assertIsNone(ws["AD100"].value)
 
     def test_leg_headers_are_fixed_and_description_spec_has_priority(self):

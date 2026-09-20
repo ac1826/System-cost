@@ -3340,7 +3340,10 @@ def export_calculated_workbook(
     leg_plant_amount_df = _build_spec_amount_export_df(
         leg_month_spec,
         leg_q_spec,
-        [*_spec_headers_for_export("腿肉", material_spec_profile), "80g"],
+        # The factory comparison uses the five standard visible buckets.  The
+        # detailed amount table additionally keeps the source buckets 80g,
+        # 150g以上 and 200-300 so that no quantity is lost there.
+        ["无规格", "80g", "110G", "120g以上", "150g以上", "120-170g", "170-220", "200-300"],
         _plant_slots_for_kind("\u817f\u8089"),
         month_label,
         baseline_label,
@@ -4543,13 +4546,14 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
         month_amounts,
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=False,
+        include_unlisted_in_denominator=True,
+        total_from_visible=True,
     )
     q_ratios = _ratio_from_amounts(
         q_amounts,
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=False,
+        include_unlisted_in_denominator=True,
         total_from_visible=True,
     )
     for plant in LEG_BASELINE_EXCLUDED_PLANTS:
@@ -4572,13 +4576,14 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
         {"合计": total_month},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=False,
+        include_unlisted_in_denominator=True,
+        total_from_visible=True,
     )["合计"]
     q_ratios["合计"] = _ratio_from_amounts(
         {"合计": total_q},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=False,
+        include_unlisted_in_denominator=True,
         total_from_visible=True,
     )["合计"]
     return month_ratios, q_ratios
@@ -4921,7 +4926,6 @@ def _fill_leg_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, mo
     _set_cell(ws, "L1", month_label_text)
     _set_cell(ws, "N1", baseline_label)
     _clear_range(ws, 3, max(ws.max_row, 100), 2, 31)
-
     for start_col, plant_header, period_header, total_col in (
         (3, "B2", None, "H2"),
         (12, "J2", "K2", "Q2"),
@@ -4930,8 +4934,8 @@ def _fill_leg_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, mo
         ws[plant_header] = "工厂"
         if period_header:
             ws[period_header] = "月份"
-        for offset, header in enumerate(headers):
-            ws.cell(2, start_col + offset).value = header
+        for offset, header in enumerate(headers, start=start_col):
+            ws.cell(2, offset).value = header
         ws[total_col] = "合计"
 
     for idx, plant in enumerate(plant_slots, start=3):
@@ -4948,15 +4952,34 @@ def _fill_leg_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, mo
         month_ratio = month_ratios.get(plant, {})
         q_ratio = q_ratios.get(plant, {})
         start = 3 + slot_idx * 3
-        _write_spec_compare_rows(ws, start, "J", "K", 12, "Q", headers, plant, month_label_text, baseline_label, month_ratio, q_ratio)
-        _write_spec_compare_rows(ws, start, "S", "T", 21, "Z", headers, plant, month_label_text, baseline_label, month_ratio, q_ratio)
+        _write_spec_compare_rows(
+            ws, start, "J", "K", 12, "Q", headers, plant,
+            month_label_text, baseline_label, month_ratio, q_ratio,
+        )
+        _write_spec_compare_rows(
+            ws, start, "S", "T", 21, "Z", headers, plant,
+            month_label_text, baseline_label, month_ratio, q_ratio,
+        )
 
 
 def _fill_bre_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, month_label: str, baseline_label: str):
     headers = ["无规格", "120G以上", "200g", "220g以上", "260g以上", "170-220g", "220-260g", "200-300", "220-300", "260-300g", "300g"]
     plant_slots = ["BB1", "BB2", "TJ", "LY", "YZ", "合计"]
-    month_ratios = _ratio_from_amounts(month_spec_amounts, headers)
-    q_ratios = _ratio_from_amounts(q_spec_amounts, headers)
+    # Keep the source's full denominator while displaying only the standard
+    # chest specification columns.  This preserves the standard sheet's
+    # intentional 99% visible total where an unlisted source bucket exists.
+    month_ratios = _ratio_from_amounts(
+        month_spec_amounts,
+        headers,
+        include_unlisted_in_denominator=True,
+        total_from_visible=True,
+    )
+    q_ratios = _ratio_from_amounts(
+        q_spec_amounts,
+        headers,
+        include_unlisted_in_denominator=True,
+        total_from_visible=True,
+    )
     month_label_text = _month_text(month_label)
 
     _clear_range(ws, 3, max(ws.max_row, 100), 2, 44)
