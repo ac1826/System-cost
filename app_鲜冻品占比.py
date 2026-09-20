@@ -3927,7 +3927,22 @@ def _filter_parts_by_material_spec(kind: str, parts, material_spec_profile=None)
     matched_mats = set()
     for part in parts:
         raw_code = norm_code(part.get("原料号"))
-        if raw_code not in allowed_raw_codes:
+        raw_desc = str(part.get("原料描述") or "")
+        # The standard ratio sheets aggregate valid source material rows, not
+        # only rows already present in the mapping workbook.  Keep an unmapped
+        # fresh/frozen leg or breast raw material when its description clearly
+        # identifies the category.  This repairs the recurring omission of
+        # 110g fresh leg material 31001941 and small-breast material 31001647
+        # without re-introducing excluded DF/无抗/德克士 items.
+        desc_key = _norm_header_key(raw_desc)
+        excluded_marker = any(marker in desc_key for marker in ("df", "无抗", "德克士", "东方甄选"))
+        fallback_valid = False
+        if raw_code not in allowed_raw_codes and not excluded_marker:
+            if kind == "腿肉":
+                fallback_valid = bool(_leg_spec_group("", raw_desc))
+            elif kind == "胸肉":
+                fallback_valid = "胸" in raw_desc and any(token in raw_desc for token in ("鲜品", "冻品"))
+        if raw_code not in allowed_raw_codes and not fallback_valid:
             continue
         filtered.append(part)
         mat = norm_code(part.get("修行后原料"))
@@ -4518,7 +4533,9 @@ def _ratio_from_amounts(
 
 
 LEG_REFERENCE_CURRENT_PLANTS = frozenset({"LY"})
-LEG_BASELINE_EXCLUDED_PLANTS = frozenset({"DL"})
+# The standard factory comparison includes DL in the Q2-Q4 baseline.  Keep
+# this set empty so plant and total rows use one consistent denominator.
+LEG_BASELINE_EXCLUDED_PLANTS = frozenset()
 
 
 def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):

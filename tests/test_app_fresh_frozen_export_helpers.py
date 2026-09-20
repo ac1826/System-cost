@@ -868,10 +868,10 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(ws["Q4"].value, 1.0)
         self.assertEqual(ws["J12"].value, "DL")
         self.assertEqual(ws["K13"].value, "Q1")
-        self.assertCellFloat(ws, "Q13", 0.0)
-        self.assertCellFloat(ws, "N14", 0.66)
+        self.assertCellFloat(ws, "Q13", 1.0)
+        self.assertCellFloat(ws, "N14", -0.1931941389383518)
         self.assertCellFloat(ws, "P14", 0.34)
-        self.assertCellFloat(ws, "Q14", 1.0)
+        self.assertCellFloat(ws, "Q14", 0.0)
 
         self.assertEqual(ws["S15"].value, "合计")
         self.assertEqual(ws["T16"].value, "Q1")
