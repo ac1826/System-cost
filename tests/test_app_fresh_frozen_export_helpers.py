@@ -29,6 +29,27 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(baseline_ratios["BB2"]["无规格"], 10 / 100)
         self.assertAlmostEqual(sum(baseline_ratios["BB2"][h] for h in headers), 1.0)
 
+    def test_leg_factory_ratios_keep_visible_total_at_100_when_source_has_unlisted_bucket(self):
+        headers = ["无规格", "110G", "120g以上", "120-170g", "170-220"]
+        baseline = {
+            "BB2": {
+                "80g": 1304.3077,
+                "无规格": 80.587,
+                "110G": 618.377,
+                "120g以上": 5090.851,
+                "120-170g": 2995.8145,
+                "170-220": 2292.326,
+                # A source-only bucket must not dilute the displayed ratios.
+                "150g以上": 4.0,
+            }
+        }
+
+        _, ratios = APP._leg_ratio_maps(baseline, baseline, headers)
+
+        self.assertAlmostEqual(sum(ratios["BB2"][h] for h in headers), 1.0)
+        self.assertAlmostEqual(ratios["BB2"]["无规格"], 80.587 / (80.587 + 618.377 + 5090.851 + 2995.8145 + 2292.326))
+        self.assertAlmostEqual(ratios["BB2"]["合计"], 1.0)
+
     def _factory_material_workbook(self, *, include_exact_summary=True, invalid_cell=None):
         buf = io.BytesIO()
         wb = Workbook()
@@ -841,7 +862,10 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertCellFloat(ws, "L3", 0.02)
         self.assertCellFloat(ws, "Q3", 1.0)
         self.assertEqual(ws["K4"].value, "Q1")
-        self.assertAlmostEqual(ws["Q4"].value, 11095.8905 / 12400.3982)
+        # Baseline ratios use the displayed leg buckets after excluding 80g;
+        # the visible total therefore remains 100% even when the source has a
+        # non-reporting bucket.
+        self.assertAlmostEqual(ws["Q4"].value, 1.0)
         self.assertEqual(ws["J12"].value, "DL")
         self.assertEqual(ws["K13"].value, "Q1")
         self.assertCellFloat(ws, "Q13", 0.0)
@@ -851,7 +875,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         self.assertEqual(ws["S15"].value, "合计")
         self.assertEqual(ws["T16"].value, "Q1")
-        self.assertAlmostEqual(ws["Z16"].value, 14888.39785 / 17971.58555)
+        self.assertAlmostEqual(ws["Z16"].value, 1.0)
         self.assertIsNone(ws["AD100"].value)
 
     def test_leg_headers_are_fixed_and_description_spec_has_priority(self):

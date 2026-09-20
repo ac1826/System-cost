@@ -4489,10 +4489,23 @@ def _ratio_from_amounts(
     out = {}
     excluded_headers = set(excluded_headers)
     for plant, values in amount_map.items():
-        if include_unlisted_in_denominator or excluded_headers:
-            total = sum(values.values()) - sum(values.get(header, 0.0) for header in excluded_headers)
+        # When the caller does not opt in to unlisted buckets, the denominator
+        # must use the same displayed specification set as the ratios.  This is
+        # important for the leg comparison: the source quantity sheet also has
+        # an 80g column, but the report intentionally does not display it.  The
+        # denominator is therefore ``displayed quantities - 80g``, not the raw
+        # row total (which made the baseline visible total 83%/89%).
+        if include_unlisted_in_denominator:
+            total = sum(values.values())
         else:
             total = sum(values.get(header, 0.0) for header in headers)
+        # An excluded bucket that is not part of the displayed header set has
+        # already been left out by the visible-only sum (for example 80g in
+        # the leg report), so do not subtract it a second time.
+        if include_unlisted_in_denominator:
+            total -= sum(values.get(header, 0.0) for header in excluded_headers)
+        else:
+            total -= sum(values.get(header, 0.0) for header in excluded_headers if header in headers)
         ratios = {header: (values.get(header, 0.0) / total if total else 0.0) for header in headers}
         visible_total = sum(values.get(header, 0.0) for header in headers)
         ratios["合计"] = (visible_total / total if total_from_visible else 1.0) if total else 0.0
@@ -4509,13 +4522,13 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
         month_amounts,
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=True,
+        include_unlisted_in_denominator=False,
     )
     q_ratios = _ratio_from_amounts(
         q_amounts,
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=True,
+        include_unlisted_in_denominator=False,
         total_from_visible=True,
     )
     for plant in LEG_BASELINE_EXCLUDED_PLANTS:
@@ -4538,13 +4551,13 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
         {"合计": total_month},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=True,
+        include_unlisted_in_denominator=False,
     )["合计"]
     q_ratios["合计"] = _ratio_from_amounts(
         {"合计": total_q},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=True,
+        include_unlisted_in_denominator=False,
         total_from_visible=True,
     )["合计"]
     return month_ratios, q_ratios
