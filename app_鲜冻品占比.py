@@ -1360,14 +1360,7 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         baseline_period = _comparison_period_text(quarter_label, baseline=True)
         r1 = {"工厂": p, "月份": month_period}
         r2 = {"工厂": "", "月份": baseline_period}
-        r3 = {
-            "工厂": "",
-            "月份": (
-                f"{month_period}-{baseline_period}"
-                if kind in ("腿肉", "胸肉")
-                else "差异"
-            ),
-        }
+        r3 = {"工厂": "", "月份": "差异"}
         for sp in specs:
             mv = mm[sp] / mt if mt else None
             qv = 0.0 if kind == "腿肉" and p in LEG_BASELINE_EXCLUDED_PLANTS else (qq[sp] / qt if qt else None)
