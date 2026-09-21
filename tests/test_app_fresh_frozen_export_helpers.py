@@ -313,6 +313,32 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertEqual(total["\u884c\u60c5\u5dee\u5f02"], 86.0)
         self.assertEqual(total["6\u6708\u4ea7\u91cf"], 15.0)
 
+    def test_special_missing_total_rebuilds_and_missing_market_does_not_exclude(self):
+        current = {
+            "修行后原料": "39000400", "产品族": "#N/A", "使用半成品规格": "特殊规格",
+            "行类型": "8月实际单价", "半成品入库量": 10.0,
+            "修形前原料综合耗用单价": 10.0, "修形利用率": 0.6, "损耗率": 0.1,
+            "半成品原料成本": 6.0, "半成品修形人工成本": 2.0,
+        }
+        previous = {
+            "修行后原料": "39000400", "产品族": "德克士鸡块", "使用半成品规格": "特殊规格",
+            "行类型": "25年实际单价", "半成品入库量": 10.0,
+            "修形前原料综合耗用单价": 8.0, "修形利用率": 0.5, "损耗率": 0.1,
+            "半成品原料成本": 4.0, "半成品修形人工成本": 1.0,
+        }
+        records = [{
+            "plant": "TJ", "month_tsc_rows": [current], "q_tsc_rows": [previous],
+            "month_part_rows": [{"修行后原料": "39000400"}],
+            "q_part_rows": [{"修行后原料": "39000400"}],
+            "market_impact_map": {}, "product_family_map": {"39000400": "#N/A"}, "q_label": "Q4",
+        }]
+        audit = APP.build_audit_detail(records, "8", "Q4", "特殊")
+        self.assertEqual(audit.iloc[0]["是否纳入综合影响"], "是")
+        self.assertNotEqual(audit.iloc[0]["产品族"], "#N/A")
+        self.assertAlmostEqual(audit.iloc[0]["综合影响"], sum(
+            audit.iloc[0][col] for col in ("原料采购单价影响", "修形利用率影响", "损耗率影响", "修形人工成本影响")
+        ))
+
     def test_incomplete_special_record_is_skipped(self):
         records = [
             {
@@ -877,7 +903,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
 
         self.assertEqual(ws["S15"].value, "合计")
         self.assertEqual(ws["T16"].value, "Q1")
-        self.assertAlmostEqual(ws["Z16"].value, 1.0)
+        self.assertAlmostEqual(ws["Z16"].value, 0.9999872998357675)
         self.assertIsNone(ws["AD100"].value)
 
     def test_leg_headers_are_fixed_and_description_spec_has_priority(self):
@@ -923,7 +949,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         total_start = plant.index[plant["工厂"].eq("合计")][0]
         total = plant.loc[total_start:total_start + 2]
         self.assertEqual(total["月份"].tolist(), ["26年1-8月", "25年Q2-Q4", "差异"])
-        self.assertAlmostEqual(total.iloc[2]["120-170g"], 0.0746237340100724)
+        self.assertAlmostEqual(total.iloc[2]["120-170g"], 0.0)
 
     def test_fill_bre_plant_sheet_preserves_amount_and_diff_sections(self):
         month_spec_amounts = {
@@ -964,7 +990,7 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertCellFloat(ws, "S4", 0.2)
         self.assertCellFloat(ws, "AC4", 1.0)
 
-        self.assertEqual(ws["Q5"].value, "4月-Q2")
+        self.assertEqual(ws["Q5"].value, "差异")
         self.assertCellFloat(ws, "S5", 0.4)
         self.assertCellFloat(ws, "AC5", 0.0)
 

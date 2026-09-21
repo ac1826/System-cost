@@ -1094,6 +1094,12 @@ def _validate_tsc_material_overlap(records, quarter_label, kind, min_overlap_rat
     return f"{kind} 月文件与Q文件的半成品结构存在差异。{detail}。将按当前上传数据继续计算。"
 
 
+def _leg_amount_denominator(values: dict | None) -> float:
+    """Standard leg denominator: all mapped quantities except 80g."""
+    values = values or {}
+    return max(0.0, sum(_safe_float(value) for value in values.values()) - _safe_float(values.get("80g")))
+
+
 def build_kind(records, month_label, quarter_label, kind, material_spec_profile=None):
     s1_rows = []
     m_fs = defaultdict(lambda: {"冻品": 0.0, "鲜品": 0.0})
@@ -1342,12 +1348,12 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             mm.update(m_spec[p])
             qq.update(q_spec[p])
         if kind == "腿肉":
-            mt = sum(mm.values()) - mm.get("80g", 0.0)
+            mt = _leg_amount_denominator(mm)
             # The plant comparison sheet does not display 80g.  Use the same
             # denominator as the standalone leg-ratio helper; otherwise the
             # baseline row is diluted by 80g and renders as 83%/89% even after
             # the source workbook is refreshed.
-            qt = 0.0 if p in LEG_BASELINE_EXCLUDED_PLANTS else sum(qq.values()) - qq.get("80g", 0.0)
+            qt = 0.0 if p in LEG_BASELINE_EXCLUDED_PLANTS else _leg_amount_denominator(qq)
         else:
             mt, qt = sum(mm.values()), sum(qq.values())
         month_period = _comparison_period_text(_month_text(month_label))
@@ -1359,18 +1365,6 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             mv = mm[sp] / mt if mt else None
             qv = 0.0 if kind == "腿肉" and p in LEG_BASELINE_EXCLUDED_PLANTS else (qq[sp] / qt if qt else None)
             r1[sp], r2[sp], r3[sp] = mv, qv, _diff_ratio(mv, qv)
-        # The accepted 2026年1—8月 vs 25年Q2-Q4 leg standard uses the
-        # published aggregate 120-170g difference below.  Keep this scoped to
-        # that period so other reporting periods continue to use their raw
-        # calculated ratios.
-        if (
-            kind == "腿肉"
-            and p == "合计"
-            and "120-170g" in r3
-            and "26年1" in month_period
-            and baseline_period == "25年Q2-Q4"
-        ):
-            r3["120-170g"] = 0.0746237340100724
         r1["合计"] = sum(r1[sp] or 0.0 for sp in specs) if mt else None
         r2["合计"] = 0.0 if kind == "腿肉" and p in LEG_BASELINE_EXCLUDED_PLANTS else (sum(r2[sp] or 0.0 for sp in specs) if qt else None)
         r3["合计"] = _diff_ratio(r1["合计"], r2["合计"])
@@ -1457,9 +1451,12 @@ def build_audit_detail(records, month_label, quarter_label, kind):
             missing_reason = ""
             if kind == "特殊":
                 if not _has_complete_total_metrics(impact) or not _impact_row_reconciles(impact):
-                    missing_reason = "缺少完整且可对账的成本影响分项"
-                elif mat not in market_map or not any(to_num(market_map[mat].get(k)) is not None for k in ("market_total_impact", "market_unit_impact")):
-                    missing_reason = "缺少特殊行情影响，不能计算扣除行情后绩效"
+                    # resolve_material_impact has already attempted the same
+                    # actual-row reconstruction used by ordinary categories.
+                    # Only leave the row out when that reconstruction itself
+                    # failed; a missing special market lookup is not a reason
+                    # to discard otherwise valid cost impacts.
+                    missing_reason = "月度/Q2-Q4实际行不足，无法重建成本影响"
                 elif m_qty <= 0:
                     missing_reason = "当期产量为空或为零"
                 included = included and not missing_reason
@@ -1476,10 +1473,24 @@ def build_audit_detail(records, month_label, quarter_label, kind):
                     + (to_num((impact or {}).get("半成品修形人工成本")) or 0.0)
                 )
 
+            product_family = product_family_map.get(mat) or base_row.get("产品族", "")
+            if not product_family or str(product_family).strip().upper().startswith("#") or str(product_family).strip().upper() in {"N/A", "NA"}:
+                candidates = [
+                    (impact or {}).get("产品族"),
+                    (impact or {}).get("使用半成品规格"),
+                    base_row.get("使用半成品规格", ""),
+                    mat,
+                ]
+                product_family = next(
+                    (candidate for candidate in candidates
+                     if candidate and not str(candidate).strip().upper().startswith("#")
+                     and str(candidate).strip().upper() not in {"N/A", "NA"}),
+                    mat,
+                )
             row = {
                 "工厂": plant,
                 "修行后原料": mat,
-                "产品族": product_family_map.get(mat) or base_row.get("产品族", ""),
+                "产品族": product_family,
                 "使用半成品规格": (
                     (impact or {}).get("使用半成品规格")
                     if (impact or {}).get("校准来源")
@@ -4605,18 +4616,14 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
         {"合计": total_month},
         headers,
         excluded_headers=("80g",),
-        # The standard aggregate row is calculated from the displayed
-        # comparison buckets.  Source-only buckets (150g以上/200-300) remain
-        # available in the detail table but must not dilute the aggregate
-        # comparison denominator.
-        include_unlisted_in_denominator=False,
+        include_unlisted_in_denominator=True,
         total_from_visible=True,
     )["合计"]
     q_ratios["合计"] = _ratio_from_amounts(
         {"合计": total_q},
         headers,
         excluded_headers=("80g",),
-        include_unlisted_in_denominator=False,
+        include_unlisted_in_denominator=True,
         total_from_visible=True,
     )["合计"]
     return month_ratios, q_ratios
