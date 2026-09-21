@@ -1303,7 +1303,7 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         qf, qx = q_fs[p]["冻品"], q_fs[p]["鲜品"]
         mt, qt = mf + mx, qf + qx
         s2_rows += [
-            {"工厂": p, "月份": f"{month_label}月", "冻品": mf / mt if mt else None, "鲜品": mx / mt if mt else None, "合计": 1 if mt else None},
+            {"工厂": p, "月份": _month_text(month_label), "冻品": mf / mt if mt else None, "鲜品": mx / mt if mt else None, "合计": 1 if mt else None},
             {"工厂": "", "月份": quarter_label, "冻品": qf / qt if qt else None, "鲜品": qx / qt if qt else None, "合计": 1 if qt else None},
             {"工厂": "", "月份": "差异", "冻品": _diff_ratio(mf / mt if mt else None, qf / qt if qt else None), "鲜品": _diff_ratio(mx / mt if mt else None, qx / qt if qt else None), "合计": _diff_ratio(1 if mt else None, 1 if qt else None)},
         ]
@@ -1319,7 +1319,7 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         q_fresh_ratio = qx / qt if qt else None
         q_total_ratio = 1 if qt else None
         s2_rows += [
-            {"工厂": "合计", "月份": f"{month_label}月", "冻品": month_frozen_ratio, "鲜品": month_fresh_ratio, "合计": 1 if mt else None},
+            {"工厂": "合计", "月份": _month_text(month_label), "冻品": month_frozen_ratio, "鲜品": month_fresh_ratio, "合计": 1 if mt else None},
             {"工厂": "", "月份": quarter_label, "冻品": q_frozen_ratio, "鲜品": q_fresh_ratio, "合计": q_total_ratio},
             {"工厂": "", "月份": "差异", "冻品": _diff_ratio(month_frozen_ratio, q_frozen_ratio), "鲜品": _diff_ratio(month_fresh_ratio, q_fresh_ratio), "合计": _diff_ratio(1 if mt else None, q_total_ratio)},
         ]
@@ -1360,7 +1360,14 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         baseline_period = _comparison_period_text(quarter_label, baseline=True)
         r1 = {"工厂": p, "月份": month_period}
         r2 = {"工厂": "", "月份": baseline_period}
-        r3 = {"工厂": "", "月份": "差异"}
+        r3 = {
+            "工厂": "",
+            "月份": (
+                f"{month_period}-{baseline_period}"
+                if kind in ("腿肉", "胸肉")
+                else "差异"
+            ),
+        }
         for sp in specs:
             mv = mm[sp] / mt if mt else None
             qv = 0.0 if kind == "腿肉" and p in LEG_BASELINE_EXCLUDED_PLANTS else (qq[sp] / qt if qt else None)
@@ -3493,13 +3500,13 @@ def _month_text(month_label: str) -> str:
 
 
 def _comparison_period_text(value: str, *, baseline: bool = False) -> str:
-    """Use the compact labels used by the standard comparison sheets."""
-    text = str(value or "").strip()
-    if baseline and ("2025年4" in text or "25年4" in text or "Q2-Q4" in text):
-        return "25年Q2-Q4"
-    if text.startswith("2026年"):
-        text = "26年" + text[len("2026年"):]
-    return text
+    """Preserve the caller's period wording for a reusable model.
+
+    The calculation model accepts arbitrary month and baseline periods.  Do
+    not rewrite them to the 2026/Q2-Q4 labels from one reference workbook.
+    ``baseline`` is retained for API compatibility with existing exporters.
+    """
+    return str(value or "").strip()
 
 
 def _safe_float(value) -> float:
