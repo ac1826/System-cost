@@ -5663,8 +5663,7 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
             if not special_audit.empty:
                 excluded = special_audit[special_audit["是否纳入综合影响"] != "是"]
                 if not excluded.empty:
-                    st.warning("部分特殊物料数据不完整，已保留核对明细；缺失项不会当作零绩效。")
-                    st.dataframe(excluded, width="stretch")
+                    st.warning("部分特殊物料数据不完整；缺失项不会当作零绩效，具体原因请在下载结果的“特殊核对”中查看。")
             elif not special_records:
                 st.info("当期系统成本未识别到特殊物料，请检查原料清单的特殊分类及特殊明细/TSC。")
         with t5:
@@ -5724,8 +5723,6 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
         run_meta["quarter_label"] = quarter_label
         append_run_log(run_meta)
 
-        with st.expander("Run Monitor", expanded=False):
-            st.json(run_meta)
     except Exception as e:
         run_meta["status"] = "failed"
         run_meta["elapsed_sec"] = round(perf_counter() - run_timer, 3)
