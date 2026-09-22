@@ -1325,8 +1325,6 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
         ]
     s2 = pd.DataFrame(s2_rows)
 
-    if kind == "腿肉":
-        m_spec = _apply_leg_reference_amounts(records, m_spec, material_spec_profile)
     spec_headers = _spec_headers_for_export(kind, material_spec_profile)
     extra_specs = [] if kind == "腿肉" else sorted(sp for sp in spec_set if sp not in spec_headers)
     specs = list(spec_headers) + extra_specs
@@ -3340,10 +3338,6 @@ def export_calculated_workbook(
         kind="腿肉",
         material_spec_profile=material_spec_profile,
     )
-    leg_quantity_reconciliation = _build_leg_quantity_reconciliation(
-        leg_records,
-        material_spec_profile,
-    )
     bre_parts = _build_part_detail_df(bre_records)
     other_parts = _build_part_detail_df(other_records)
     special_parts = _build_part_detail_df(special_records)
@@ -3353,7 +3347,6 @@ def export_calculated_workbook(
         kind="腿肉",
         material_spec_profile=material_spec_profile,
     )
-    leg_month_spec = _apply_leg_reference_amounts(leg_records, leg_month_spec, material_spec_profile)
     bre_month_spec, bre_q_spec = _build_spec_amounts(
         bre_records,
         _bre_spec_group,
@@ -3439,7 +3432,6 @@ def export_calculated_workbook(
         write_export_sheet(writer, f"\u80f8\u8089\u5206\u5de5\u5382\u5e95\u8868-{baseline_label}", bre_plant_amount_df, title=f"\u80f8\u8089\u5206\u5de5\u5382\u5e95\u8868\uff08{month_label}\u6708 vs {baseline_label}\uff09")
         write_export_sheet(writer, f"其他分工厂底表-{baseline_label}", other_plant_amount_df, title=f"其他分工厂底表（{month_label}月 vs {baseline_label}）")
         write_export_sheet(writer, "腿肉核对", leg_audit_export, title="腿肉核对明细")
-        write_export_sheet(writer, "腿肉数量对账", leg_quantity_reconciliation, title="腿肉数量对账（当前源文件 vs 标准表）")
         write_export_sheet(writer, "胸肉核对", bre_audit_export, title="胸肉核对明细")
         write_export_sheet(writer, "其他核对", other_audit_export, title="其他核对明细")
         write_export_sheet(writer, "特殊核对", special_audit_export, title="特殊核对明细")
@@ -3462,7 +3454,6 @@ def export_calculated_workbook(
             "其他",
             "特殊",
             "特殊核对",
-            "腿肉数量对账",
             f"腿肉占比-{month_label}",
             f"胸肉占比-{month_label}",
             f"其他占比-{month_label}",
@@ -3898,9 +3889,6 @@ def _load_material_spec_profile(source):
         "lookup": lookup,
         "headers": headers,
         "reference_impacts": _load_reference_impact_profile(source),
-        "leg_reference_current_amounts": _load_leg_reference_current_amounts(source),
-        "leg_reference_quantity_rows": _load_leg_reference_quantity_rows(source),
-        "leg_reference_baseline_ratios": _load_leg_reference_baseline_ratios(source),
     }
 
 
@@ -5266,7 +5254,6 @@ def export_template_workbook(
         kind="腿肉",
         material_spec_profile=material_spec_profile,
     )
-    leg_month_spec = _apply_leg_reference_amounts(leg_records, leg_month_spec, material_spec_profile)
     bre_month_spec, bre_q_spec = _build_spec_amounts(
         bre_records,
         _bre_spec_group,
@@ -5603,13 +5590,6 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
             "其他",
             material_spec_profile=material_spec_profile,
         )
-        leg_ratio_warnings = _leg_ratio_reconciliation_warnings(
-            leg_s3,
-            (material_spec_profile or {}).get("leg_reference_baseline_ratios"),
-        )
-        run_meta["leg_ratio_reconciliation_warnings"] = leg_ratio_warnings
-        if leg_ratio_warnings and not SKIP_STREAMLIT_UI:
-            st.warning("腿肉分工厂基期占比与标准表存在来源差异：\n" + "\n".join(f"- {item}" for item in leg_ratio_warnings[:20]))
         leg_audit = build_audit_detail(leg_records, month_label, quarter_label, "腿肉")
         bre_audit = build_audit_detail(bre_records, month_label, quarter_label, "胸肉")
         other_audit = build_audit_detail(other_records, month_label, quarter_label, "其他")
