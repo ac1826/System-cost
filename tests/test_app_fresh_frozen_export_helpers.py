@@ -906,19 +906,24 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(ws["Z16"].value, 0.9999872998357675)
         self.assertIsNone(ws["AD100"].value)
 
-    def test_leg_headers_are_fixed_and_description_spec_has_priority(self):
+    def test_leg_headers_are_fixed_and_material_mapping_has_priority(self):
         self.assertEqual(APP._spec_headers_for_export("腿肉", {"headers": {"腿肉": ["150g以上", "200-300"]}}), ["无规格", "110G", "120g以上", "120-170g", "170-220"])
         profile = {"lookup": {"腿肉": {"A": "120g以上"}}}
         resolved = APP._resolve_spec_bucket("腿肉", "A", "120g以上", "鸡带皮上腿肉/110g/鲜品", APP._leg_spec_group, profile)
-        self.assertEqual(resolved, "110G")
+        self.assertEqual(resolved, "120g以上")
+        profile_150 = {"lookup": {"腿肉": {"B": "150g以上"}}}
+        self.assertEqual(
+            APP._resolve_spec_bucket("腿肉", "B", "150g以上", "鸡带皮上腿肉/120-170g/鲜品", APP._leg_spec_group, profile_150),
+            "150g以上",
+        )
 
-    def test_leg_reference_amounts_override_ly_and_rebuild_total(self):
+    def test_leg_reference_amounts_do_not_override_source_quantities(self):
         month = {"BB2": {"无规格": 2}, "LY": {"120g以上": 75}, "合计": {"无规格": 2, "120g以上": 75}}
         profile = {"leg_reference_current_amounts": {"LY": {"120g以上": 24.182, "120-170g": 15.4029, "170-220": 328.6256}}}
         result = APP._apply_leg_reference_amounts([{"plant": "BB2"}, {"plant": "LY"}], month, profile)
-        self.assertEqual(result["LY"], profile["leg_reference_current_amounts"]["LY"])
+        self.assertEqual(result["LY"], month["LY"])
         self.assertAlmostEqual(result["合计"]["无规格"], 2.0)
-        self.assertAlmostEqual(result["合计"]["170-220"], 328.6256)
+        self.assertAlmostEqual(result["合计"]["120g以上"], 75.0)
 
     def test_leg_build_kind_uses_visible_columns_and_baseline_80g_denominator(self):
         records = [{
@@ -938,6 +943,30 @@ class FreshFrozenExportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(bb1.iloc[1]["120g以上"], 0.75)
         self.assertAlmostEqual(bb1.iloc[1]["合计"], 1.0)
         self.assertEqual(bb1["月份"].tolist(), ["3月", "Q1", "差异"])
+
+    def test_leg_150g_is_in_denominator_but_not_120_170g(self):
+        values = {"无规格": 0, "80g": 10, "110G": 0, "120g以上": 0, "150g以上": 4, "120-170g": 6, "170-220": 0, "200-300": 0}
+        ratios = APP._ratio_from_amounts(
+            {"BB2": values},
+            ["无规格", "110G", "120g以上", "120-170g", "170-220"],
+            excluded_headers=("80g",),
+            include_unlisted_in_denominator=True,
+            total_from_visible=True,
+        )["BB2"]
+        self.assertAlmostEqual(ratios["120-170g"], 6 / 10)
+        self.assertAlmostEqual(ratios["合计"], 6 / 10)
+
+    def test_leg_ratio_reconciliation_reports_source_difference_without_override(self):
+        frame = pd.DataFrame([
+            {"工厂": "合计", "月份": "26年1-8月", "无规格": 0.01, "110G": 0.0, "120g以上": 0.33, "120-170g": 0.2655101117068196, "170-220": 0.39, "合计": 1.0},
+            {"工厂": "", "月份": "Q2-Q4", "无规格": 0.0071, "110G": 0.0534, "120g以上": 0.6029, "120-170g": 0.1905020029643853, "170-220": 0.1460, "合计": 1.0},
+            {"工厂": "", "月份": "差异", "无规格": 0.0029, "110G": -0.0534, "120g以上": -0.2729, "120-170g": 0.0750081087424343, "170-220": 0.2440, "合计": 0.0},
+        ])
+        reference = {"120-170g": 0.19088637769674718, "来源": "腿肉分工厂!V15"}
+        warnings = APP._leg_ratio_reconciliation_warnings(frame, reference)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("保留当前Q源文件重建结果", warnings[0])
+        self.assertAlmostEqual(frame.iloc[2]["120-170g"], 0.0750081087424343)
 
     def test_leg_build_kind_uses_accepted_1_to_8_aggregate_difference_and_labels(self):
         records = [{

@@ -3340,6 +3340,10 @@ def export_calculated_workbook(
         kind="腿肉",
         material_spec_profile=material_spec_profile,
     )
+    leg_quantity_reconciliation = _build_leg_quantity_reconciliation(
+        leg_records,
+        material_spec_profile,
+    )
     bre_parts = _build_part_detail_df(bre_records)
     other_parts = _build_part_detail_df(other_records)
     special_parts = _build_part_detail_df(special_records)
@@ -3435,6 +3439,7 @@ def export_calculated_workbook(
         write_export_sheet(writer, f"\u80f8\u8089\u5206\u5de5\u5382\u5e95\u8868-{baseline_label}", bre_plant_amount_df, title=f"\u80f8\u8089\u5206\u5de5\u5382\u5e95\u8868\uff08{month_label}\u6708 vs {baseline_label}\uff09")
         write_export_sheet(writer, f"其他分工厂底表-{baseline_label}", other_plant_amount_df, title=f"其他分工厂底表（{month_label}月 vs {baseline_label}）")
         write_export_sheet(writer, "腿肉核对", leg_audit_export, title="腿肉核对明细")
+        write_export_sheet(writer, "腿肉数量对账", leg_quantity_reconciliation, title="腿肉数量对账（当前源文件 vs 标准表）")
         write_export_sheet(writer, "胸肉核对", bre_audit_export, title="胸肉核对明细")
         write_export_sheet(writer, "其他核对", other_audit_export, title="其他核对明细")
         write_export_sheet(writer, "特殊核对", special_audit_export, title="特殊核对明细")
@@ -3457,6 +3462,7 @@ def export_calculated_workbook(
             "其他",
             "特殊",
             "特殊核对",
+            "腿肉数量对账",
             f"腿肉占比-{month_label}",
             f"胸肉占比-{month_label}",
             f"其他占比-{month_label}",
@@ -3893,7 +3899,83 @@ def _load_material_spec_profile(source):
         "headers": headers,
         "reference_impacts": _load_reference_impact_profile(source),
         "leg_reference_current_amounts": _load_leg_reference_current_amounts(source),
+        "leg_reference_quantity_rows": _load_leg_reference_quantity_rows(source),
+        "leg_reference_baseline_ratios": _load_leg_reference_baseline_ratios(source),
     }
+
+
+def _load_leg_reference_baseline_ratios(source):
+    """Read the standard workbook's displayed aggregate baseline ratios.
+
+    These values are audit controls only.  Some historical standard workbooks
+    obtain them from an external linked workbook, so they must never replace
+    ratios rebuilt from the uploaded Q source files.
+    """
+    if source is None:
+        return {}
+    wb = _load_workbook_cached(source, data_only=True)
+    sheet_name = next((name for name in wb.sheetnames if "腿肉分工厂" in str(name)), None)
+    if sheet_name is None:
+        return {}
+    ws = wb[sheet_name]
+    known_headers = set(_spec_headers_for_kind("腿肉"))
+    for row_idx in range(1, ws.max_row + 1):
+        for col_idx in range(1, max(1, ws.max_column - 1)):
+            if str(ws.cell(row_idx, col_idx).value or "").strip() != "合计":
+                continue
+            period_text = str(ws.cell(row_idx, col_idx + 1).value or "").strip().upper()
+            if "Q" not in period_text:
+                continue
+            out = {}
+            # The standard workbook has a separate baseline comparison block
+            # whose headers are several rows above the aggregate row.  Only
+            # accept recognized specification labels so numeric cells from the
+            # intervening factory rows cannot become fake headers.
+            for value_col in range(col_idx + 2, ws.max_column + 1):
+                header = ""
+                for header_row in range(row_idx - 1, 0, -1):
+                    candidate = str(ws.cell(header_row, value_col).value or "").strip()
+                    if candidate in known_headers:
+                        header = candidate
+                        break
+                value = to_num(ws.cell(row_idx, value_col).value)
+                if header and value is not None:
+                    out[header] = float(value)
+            if out:
+                out["期间"] = period_text
+                out["来源"] = f"{sheet_name}!{ws.cell(row_idx, col_idx).coordinate}"
+                return out
+    return {}
+
+
+def _load_leg_reference_quantity_rows(source):
+    """Read current-period leg quantity detail from the standard workbook."""
+    if source is None:
+        return []
+    stream = io.BytesIO(source.getvalue()) if hasattr(source, "getvalue") else source
+    wb = load_workbook(stream, read_only=True, data_only=True)
+    sheet_name = next((name for name in wb.sheetnames if "腿肉占比" in str(name)), None)
+    if sheet_name is None:
+        return []
+    ws = wb[sheet_name]
+    rows = []
+    plants = set(_plant_slots_for_kind("腿肉"))
+    for row_idx in range(1, ws.max_row + 1):
+        plant = normalize_plant_code(ws.cell(row_idx, 2).value)
+        raw_code = norm_code(ws.cell(row_idx, 3).value)
+        qty = to_num(ws.cell(row_idx, 5).value)
+        if plant not in plants or not raw_code or qty is None:
+            continue
+        raw_desc = str(ws.cell(row_idx, 4).value or "").strip()
+        standard_spec = _normalize_material_spec_label("腿肉", ws.cell(row_idx, 8).value)
+        rows.append({
+            "工厂": plant,
+            "物料号": raw_code,
+            "原料描述": raw_desc,
+            "标准规格": standard_spec,
+            "标准数量": float(qty),
+        })
+    return rows
 
 
 def _load_leg_reference_current_amounts(source):
@@ -4268,16 +4350,21 @@ def _build_override_market_impact_map(
 
 
 def _resolve_spec_bucket(kind: str, raw_code: str, spec_text: str, raw_desc: str, spec_group_fn, material_spec_profile=None):
+    if material_spec_profile:
+        kind_lookup = (material_spec_profile.get("lookup") or {}).get(kind, {})
+        mapped_spec = str(kind_lookup.get(raw_code) or "").strip()
+        # The standard workbook resolves the displayed specification from the
+        # material-number mapping table (VLOOKUP) before using description
+        # text.  This prevents a stale description such as 110g from
+        # overriding an authoritative 120g以上/150g以上 mapping.
+        if mapped_spec:
+            return spec_group_fn(mapped_spec, raw_desc)
+        if kind != "腿肉":
+            return None
     if kind == "腿肉":
         desc_spec = spec_group_fn("", raw_desc)
         if desc_spec:
             return desc_spec
-    if material_spec_profile:
-        kind_lookup = (material_spec_profile.get("lookup") or {}).get(kind, {})
-        mapped_spec = str(kind_lookup.get(raw_code) or "").strip()
-        if not mapped_spec:
-            return None
-        return spec_group_fn(mapped_spec, raw_desc)
     return spec_group_fn(spec_text, raw_desc)
 
 
@@ -4575,6 +4662,82 @@ def _ratio_from_amounts(
     return out
 
 
+def _build_leg_quantity_reconciliation(records, material_spec_profile=None):
+    """Reconcile current leg quantities to the uploaded standard detail.
+
+    Quantities stay in the source unit (normally grams) so the table can be
+    traced directly to each workbook row.  The ratio builders continue to
+    convert quantities to tonnes only at the aggregation boundary.
+    """
+    profile = material_spec_profile or {}
+    standard_rows = profile.get("leg_reference_quantity_rows") or []
+    current = {}
+    lookup = (profile.get("lookup") or {}).get("腿肉") or {}
+    for record in records or []:
+        plant = normalize_plant_code(record.get("plant"))
+        for part in record.get("month_part_rows_raw") or record.get("month_part_rows") or []:
+            raw_code = norm_code(part.get("原料号"))
+            qty = to_num(part.get("数量"))
+            if not plant or not raw_code or qty is None:
+                continue
+            key = (plant, raw_code)
+            item = current.setdefault(key, {
+                "工厂": plant,
+                "物料号": raw_code,
+                "原料描述": str(part.get("原料描述") or "").strip(),
+                "当前规格": _leg_spec_group(str(lookup.get(raw_code) or ""), str(part.get("原料描述") or "")) or "",
+                "当前数量": 0.0,
+            })
+            item["当前数量"] += float(qty)
+
+    standard = {}
+    for row in standard_rows:
+        plant = normalize_plant_code(row.get("工厂"))
+        raw_code = norm_code(row.get("物料号"))
+        qty = to_num(row.get("标准数量"))
+        if not plant or not raw_code or qty is None:
+            continue
+        key = (plant, raw_code)
+        item = standard.setdefault(key, {
+            "工厂": plant,
+            "物料号": raw_code,
+            "原料描述": str(row.get("原料描述") or "").strip(),
+            "标准规格": str(row.get("标准规格") or "").strip(),
+            "标准数量": 0.0,
+        })
+        item["标准数量"] += float(qty)
+
+    rows = []
+    for key in sorted(set(current) | set(standard)):
+        cur = current.get(key, {})
+        ref = standard.get(key, {})
+        current_spec = str(cur.get("当前规格") or "").strip()
+        standard_spec = str(ref.get("标准规格") or "").strip()
+        description = str(cur.get("原料描述") or ref.get("原料描述") or "").strip()
+        current_qty = float(cur.get("当前数量") or 0.0)
+        standard_qty = float(ref.get("标准数量") or 0.0)
+        quantity_diff = current_qty - standard_qty
+        if current_spec and standard_spec and current_spec != standard_spec:
+            status = "物料映射差异"
+        elif abs(quantity_diff) > 1e-9:
+            status = "源数量差异"
+        else:
+            status = "一致"
+        rows.append({
+            "工厂": key[0],
+            "物料号": key[1],
+            "原料描述": description,
+            "当前规格": current_spec,
+            "标准规格": standard_spec,
+            "当前数量": current_qty,
+            "标准数量": standard_qty,
+            "数量差异": quantity_diff,
+            "核对结论": status,
+        })
+    columns = ["工厂", "物料号", "原料描述", "当前规格", "标准规格", "当前数量", "标准数量", "数量差异", "核对结论"]
+    return pd.DataFrame(rows, columns=columns)
+
+
 LEG_REFERENCE_CURRENT_PLANTS = frozenset({"LY"})
 # The standard factory comparison includes DL in the Q2-Q4 baseline.  Keep
 # this set empty so plant and total rows use one consistent denominator.
@@ -4629,24 +4792,38 @@ def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
     return month_ratios, q_ratios
 
 
+def _leg_ratio_reconciliation_warnings(leg_s3: pd.DataFrame, reference_ratios: dict | None, tolerance=1e-6):
+    """Compare rebuilt aggregate Q ratios with the standard workbook control."""
+    reference_ratios = reference_ratios or {}
+    if leg_s3 is None or leg_s3.empty or not reference_ratios:
+        return []
+    total_indexes = leg_s3.index[leg_s3["工厂"].astype(str).str.strip().eq("合计")].tolist()
+    if not total_indexes:
+        return []
+    total_idx = total_indexes[0]
+    if total_idx + 1 not in leg_s3.index:
+        return []
+    baseline_row = leg_s3.loc[total_idx + 1]
+    source = reference_ratios.get("来源", "标准表腿肉分工厂")
+    warnings = []
+    for header in _spec_headers_for_kind("腿肉"):
+        expected = to_num(reference_ratios.get(header))
+        actual = to_num(baseline_row.get(header))
+        if expected is None or actual is None:
+            continue
+        delta = float(actual) - float(expected)
+        if abs(delta) > tolerance:
+            warnings.append(
+                f"腿肉合计基期{header}占比与标准表不一致：当前源文件={actual:.12f}，"
+                f"标准表={expected:.12f}，差异={delta:.12f}；标准来源={source}。"
+                "保留当前Q源文件重建结果，未使用标准值覆盖。"
+            )
+    return warnings
+
+
 def _apply_leg_reference_amounts(records, month_amounts: dict, material_spec_profile=None):
-    reference_amounts = (material_spec_profile or {}).get("leg_reference_current_amounts") or {}
-    if not reference_amounts:
-        return month_amounts
-
-    out = {plant: dict(values) for plant, values in month_amounts.items() if plant != "合计"}
-    record_plants = {str(record.get("plant") or "").strip() for record in records}
-    for plant in LEG_REFERENCE_CURRENT_PLANTS & record_plants:
-        values = reference_amounts.get(plant)
-        if values:
-            out[plant] = dict(values)
-
-    total = defaultdict(float)
-    for values in out.values():
-        for header, value in values.items():
-            total[header] += _safe_float(value)
-    out["合计"] = dict(total)
-    return out
+    """Keep source quantities authoritative; standard quantities are audit-only."""
+    return month_amounts
 
 
 def _clear_rows_for_ratio_comparison(ws, start_row: int, plant_count: int, start_col: int, end_col: int):
@@ -5426,6 +5603,13 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
             "其他",
             material_spec_profile=material_spec_profile,
         )
+        leg_ratio_warnings = _leg_ratio_reconciliation_warnings(
+            leg_s3,
+            (material_spec_profile or {}).get("leg_reference_baseline_ratios"),
+        )
+        run_meta["leg_ratio_reconciliation_warnings"] = leg_ratio_warnings
+        if leg_ratio_warnings and not SKIP_STREAMLIT_UI:
+            st.warning("腿肉分工厂基期占比与标准表存在来源差异：\n" + "\n".join(f"- {item}" for item in leg_ratio_warnings[:20]))
         leg_audit = build_audit_detail(leg_records, month_label, quarter_label, "腿肉")
         bre_audit = build_audit_detail(bre_records, month_label, quarter_label, "胸肉")
         other_audit = build_audit_detail(other_records, month_label, quarter_label, "其他")
