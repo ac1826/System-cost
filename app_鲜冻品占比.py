@@ -1648,11 +1648,10 @@ def build_special_product_family_summary(audit_df: pd.DataFrame, month_label: st
             for _, row in excluded.iterrows():
                 family = str(row.get('产品族') or row.get('修行后原料') or '').replace('无抗', '可溯源')
                 missing.append({'产品族': family, **{c: None for c in value_cols},
-                                '数据状态': row.get('未纳入原因') or '数据不完整，详见特殊核对'})
+                                '数据状态': '已忽略：' + str(row.get('未纳入原因') or '数据不完整，详见特殊核对')})
             summary = pd.concat([summary, pd.DataFrame(missing)], ignore_index=True)
-            summary.loc[summary['产品族'].eq('合计'), value_cols] = float('nan')
-            summary.loc[summary['产品族'].eq('合计'), '数据状态'] = '部分物料缺数据，完整累计暂不可用'
-            summary.loc[summary['产品族'].eq('影响'), value_cols] = float('nan')
+            summary.loc[summary['产品族'].eq('合计'), '数据状态'] = '已忽略不完整物料，按有效物料累计'
+            summary.loc[summary['产品族'].eq('影响'), '数据状态'] = '按有效物料合计计算'
     return summary
 
 
@@ -5663,7 +5662,7 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
             if not special_audit.empty:
                 excluded = special_audit[special_audit["是否纳入综合影响"] != "是"]
                 if not excluded.empty:
-                    st.warning("部分特殊物料数据不完整；缺失项不会当作零绩效，具体原因请在下载结果的“特殊核对”中查看。")
+                    st.warning("部分特殊物料数据不完整，已忽略并按有效物料正常累计；具体原因请在下载结果的“特殊核对”中查看。")
             elif not special_records:
                 st.info("当期系统成本未识别到特殊物料，请检查原料清单的特殊分类及特殊明细/TSC。")
         with t5:
