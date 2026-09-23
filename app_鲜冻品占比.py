@@ -14,7 +14,7 @@ import pandas as pd
 from period_support import (filename_period, period_label, period_range, workbook_period, group_system_uploads, unique_baselines, filter_period_rows, cumulative_performance, cumulative_ratios, cumulative_spec_ratios, batch_archive)
 import streamlit as st
 from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import get_column_letter, column_index_from_string
 from openpyxl.cell.cell import MergedCell
 from openpyxl.worksheet.worksheet import Worksheet
 from openpyxl.styles import PatternFill, Alignment, Font, Border, Side, Color
@@ -1178,7 +1178,9 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             if m_qty <= 0:
                 continue
 
-            valid_mats.add(mat)
+            include_production = mat not in rec.get("production_excluded_mats", set())
+            if include_production:
+                valid_mats.add(mat)
             price_impact = to_num(impact.get("修形前原料综合耗用单价")) or 0.0
             market_gap = _calc_market_gap(kind, price_impact, market_map, mat, m_qty, q_qty, impact)
 
@@ -1187,8 +1189,9 @@ def build_kind(records, month_label, quarter_label, kind, material_spec_profile=
             agg["修形利用率影响"] += to_num(impact.get("修形利用率")) or 0.0
             agg["损耗率影响"] += to_num(impact.get("损耗率")) or 0.0
             agg["修形人工成本影响"] += to_num(impact.get("半成品修形人工成本")) or 0.0
-            agg[f"{month_label}月产量"] += m_qty
-            agg[f"{quarter_label}月均产量"] += q_qty
+            if include_production:
+                agg[f"{month_label}月产量"] += m_qty
+                agg[f"{quarter_label}月均产量"] += q_qty
 
         for p in month_fs_parts:
             t, q = p["鲜冻"], p["数量"]
@@ -1383,6 +1386,7 @@ def build_audit_detail(records, month_label, quarter_label, kind):
         "使用半成品规格",
         "耗用单价",
         "是否纳入综合影响",
+        "是否纳入产量合计",
         "未纳入原因",
         "影响口径",
         "月行类型",
@@ -1496,6 +1500,7 @@ def build_audit_detail(records, month_label, quarter_label, kind):
                 ),
                 "耗用单价": to_num((mrow or {}).get("修形前原料综合耗用单价")),
                 "是否纳入综合影响": "是" if included else "否",
+                "是否纳入产量合计": "否" if mat in rec.get("production_excluded_mats", set()) else "是",
                 "未纳入原因": missing_reason,
                 "影响口径": impact_scope,
                 "月行类型": (mrow or {}).get("行类型", ""),
@@ -2327,6 +2332,46 @@ def _rebuild_full_wing_group_total(month_rows, quarter_rows=None, quarter_label=
         "重建来源": "全翅分割专用公式",
     }
     return row if _impact_row_reconciles(row) else None
+
+
+def _merge_full_wing_record(record, month_source, quarter_source, month_xls, quarter_xls):
+    """全翅正常参与产量汇总、成本、鲜冻和规格计算。"""
+    wing_rows = []
+    wing_totals = []
+    for source, xls, row_key, part_key in (
+        (month_source, month_xls, "month_tsc_rows", "month_part_rows"),
+        (quarter_source, quarter_xls, "q_tsc_rows", "q_part_rows"),
+    ):
+        frame = read_tsc_df(xls, "其他-全翅")
+        rows, codes = parse_tsc(frame) if frame is not None else ([], {})
+        rows = _mark_full_wing_group_rows(rows)
+        rows = [row for row in rows if _looks_like_semifinished_code(row.get("修行后原料"))
+                or _is_group_level_row(row)]
+        totals = _extract_total_impact_rows(source, "其他-全翅")
+        group_totals = _valid_full_wing_group_total_rows(totals)
+        totals = [row for row in totals if norm_code(row.get("修行后原料")) != "全翅分割"] + group_totals
+        wing_rows.append(rows)
+        wing_totals.append(totals)
+        record["code_to_spec"].update(codes)
+        if "其他-全翅" in xls.sheet_names:
+            parts = parse_part(read_sheet_safe(xls, "其他-全翅", _score_part_columns))
+            record[part_key].extend(parts)
+    if not wing_rows[0] and not wing_rows[1]:
+        return
+    if not any(norm_code(row.get("修行后原料")) == "全翅分割" for row in wing_totals[0]):
+        rebuilt = _rebuild_full_wing_group_total(wing_rows[0], wing_rows[1], record.get("q_label"))
+        if rebuilt is not None:
+            wing_totals[0].append(rebuilt)
+    for rows, totals, key in zip(wing_rows, wing_totals, ("month_tsc_rows", "q_tsc_rows")):
+        rows = _replace_impact_rows(rows, totals)
+        materials = {norm_code(row.get("修行后原料")) for row in rows}
+        # 同一物料以专用表为准，避免与普通其他TSC重复计入成本。
+        record[key] = [row for row in record[key] if norm_code(row.get("修行后原料")) not in materials] + rows
+        if record.get("allowed_mats") is not None:
+            record["allowed_mats"].update(materials)
+    record["source_month_tsc_rows"] = record["month_tsc_rows"]
+    record["month_total_impact_map"].update(_index_total_impact_rows(wing_totals[0]))
+    record["product_family_map"]["全翅分割"] = "全翅分割"
 
 
 def _extract_full_wing_child_materials(source):
@@ -3601,6 +3646,8 @@ def _build_kind_detail_df(audit_df: pd.DataFrame, month_label: str, quarter_labe
         market_col,
         "综合影响",
     ]
+    if "是否纳入产量合计" in detail.columns:
+        cols.append("是否纳入产量合计")
     detail = detail.reindex(columns=cols)
     if not detail.empty:
         detail["_impact_abs"] = detail["综合影响"].abs()
@@ -3630,6 +3677,9 @@ def _build_grouped_kind_summary(detail_df: pd.DataFrame, month_label: str, quart
                 q_qty_col,
             ]
         )
+    detail_df = detail_df.copy()
+    if "是否纳入产量合计" in detail_df.columns:
+        detail_df.loc[detail_df["是否纳入产量合计"] == "否", [month_qty_col, q_qty_col]] = 0.0
     grouped = (
         detail_df.groupby(["产品族", "使用半成品规格"], as_index=False, dropna=False)[
             [
@@ -4214,6 +4264,395 @@ def _load_factory_material_comparison_profile(source, *, include_part_rows=True)
     }
 
 
+def _source_bytes(source):
+    """Return an uploaded workbook or path as bytes without changing its cursor."""
+    if hasattr(source, "getvalue"):
+        return source.getvalue()
+    if hasattr(source, "read"):
+        position = source.tell() if hasattr(source, "tell") else None
+        if hasattr(source, "seek"):
+            source.seek(0)
+        data = source.read()
+        if position is not None and hasattr(source, "seek"):
+            source.seek(position)
+        return data
+    return Path(str(source)).read_bytes()
+
+
+class _FreshComparisonView:
+    """Read legacy coordinates by business keys when the exporter uses tidy tables.
+
+    The reference workbook supplies only row identities, never result amounts.
+    No compatibility cells are added to the exported workbook.
+    """
+    def __init__(self, workbook, reference=None):
+        self.workbook = workbook
+        self.reference = reference
+        self.tables = {}
+        for name in ("腿肉", "胸肉", "其他", "特殊"):
+            ws = workbook[name]
+            if ws['A3'].value not in ('工厂', '产品族'):
+                continue
+            headers = [c.value for c in ws[3]]
+            self.tables[name] = [dict(zip(headers, row)) for row in ws.iter_rows(min_row=4, values_only=True)
+                                 if row[0] not in (None, '合计', '影响')]
+
+    def value(self, sheet, coord):
+        from openpyxl.utils.cell import coordinate_from_string
+        if sheet not in ("腿肉", "胸肉", "其他", "特殊"):
+            raise ValueError(f"不支持的鲜冻品结果页：{sheet}")
+        col, row = coordinate_from_string(coord.replace('$', '').upper())
+        index = column_index_from_string(col)
+        if sheet not in self.tables or index < 43:
+            cell = self.workbook[sheet][coord.replace('$', '')]
+            if cell.data_type == 'e' or cell.value is None:
+                raise ValueError(f"鲜冻品结果缺少已计算值或存在错误：{sheet}!{coord}")
+            return cell.value
+        if self.reference is None:
+            raise ValueError("旧版外部地址回填需要原鲜冻品规格工作簿，以核对工厂及特殊产品族行位置。")
+        ws = self.reference[sheet]
+        if index == 43:
+            return ws.cell(row, index).value
+        if sheet == '特殊' and index == 44:
+            return ws.cell(row, index).value
+        # AQ is the plant key; special's AR is its product-family key.
+        key = ws.cell(row, 44 if sheet == '特殊' else 43).value
+        if row == 2:
+            return ws.cell(row, index).value
+        metric_offset = index - (45 if sheet == '特殊' else 44)
+        metrics = ['原料采购单价影响', '行情差异', '扣除行情后采购绩效',
+                   '修形利用率影响', '损耗率影响', '修形人工成本影响', '综合影响']
+        if not 0 <= metric_offset < len(metrics):
+            raise ValueError(f"未支持的旧版结果字段：{sheet}!{coord}")
+        metric = metrics[metric_offset]
+        key_field = '产品族' if sheet == '特殊' else '工厂'
+        if sheet == '特殊' and isinstance(key, str):
+            key = key.replace('无抗', '可溯源')
+        matches = [item for item in self.tables[sheet] if str(item[key_field]).casefold() == str(key).casefold()]
+        # Exported excluded special rows are deliberately blank; valid family totals
+        # remain authoritative, matching build_special_product_family_summary.
+        values = [item.get(metric, item.get('行情影响') if metric == '行情差异' else None) for item in matches]
+        values = [v for v in values if v is not None]
+        if not values:
+            # A missing summary row is zero only when the generated audit proves
+            # there are no included contributions for that known source key.
+            audit_name = sheet + '核对'
+            if audit_name in self.workbook and key not in (None, '#N/A', '合计', '影响'):
+                audit = self.workbook[audit_name]
+                headers = [c.value for c in audit[3]]
+                if key_field in headers and '是否纳入综合影响' in headers:
+                    records = [dict(zip(headers, r)) for r in audit.iter_rows(min_row=4, values_only=True)]
+                    included = [r for r in records if str(r.get(key_field)).replace('无抗', '可溯源') == str(key)
+                                and r.get('是否纳入综合影响') == '是']
+                    if not included and (sheet == '特殊' or key in PLANT_CODE_MAP.values()):
+                        return 0.0
+            raise ValueError(f"鲜冻品结果找不到有效结果：{sheet} / {key} / {metric}")
+        if len(values) != 1:
+            raise ValueError(f"鲜冻品结果键重复：{sheet} / {key} / {metric}")
+        return values[0]
+
+
+def _eval_external_formula(formula, fresh_wb, reference_wb=None, target_books=None):
+    """Evaluate the supported external formulas; reject missing/error results."""
+    from openpyxl.formula import Tokenizer
+    from openpyxl.utils.cell import range_boundaries
+    view = fresh_wb if isinstance(fresh_wb, _FreshComparisonView) else _FreshComparisonView(fresh_wb, reference_wb)
+    tokens = [t for t in Tokenizer(formula).items if t.type != 'WHITE-SPACE']
+    pos = 0
+
+    class Range:
+        def __init__(self, token):
+            ref = token.rsplit('!', 1)
+            if len(ref) != 2:
+                raise ValueError(f"仅支持鲜冻品外部引用：{token}")
+            source = ref[0].strip("'").replace("''", "'")
+            match = re.fullmatch(r'.*\[([^]]+)\]([^!]+)', source)
+            if not match or (target_books is not None and match[1] not in target_books):
+                raise ValueError(f"不能在同一公式中混用非目标外部链接：{token}")
+            self.sheet = match[2]
+            self.bounds = range_boundaries(ref[1].upper())
+            if any(v is None for v in self.bounds):
+                raise ValueError(f"回填范围必须是有限单元格区域：{token}")
+
+        def values(self):
+            a,b,c,d = self.bounds
+            return [[view.value(self.sheet, f'{get_column_letter(x)}{y}') for x in range(a,c+1)] for y in range(b,d+1)]
+
+    def scalar(value):
+        if isinstance(value, Range):
+            rows = value.values()
+            if len(rows) != 1 or len(rows[0]) != 1:
+                raise ValueError('期望单个外部单元格')
+            value = rows[0][0]
+        return value
+
+    def number(value):
+        value = scalar(value)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f'外部结果不是有效数字：{value!r}')
+        return value
+
+    def expression():
+        nonlocal pos
+        value = atom()
+        while pos < len(tokens) and tokens[pos].type == 'OPERATOR-INFIX' and tokens[pos].value == '+':
+            pos += 1
+            value = number(value) + number(atom())
+        return value
+
+    def atom():
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ValueError('外部公式不完整')
+        token = tokens[pos]
+        pos += 1
+        if token.type == 'OPERAND':
+            if token.subtype == 'RANGE':
+                return Range(token.value)
+            if token.subtype == 'TEXT':
+                return token.value[1:-1].replace('""', '"')
+            if token.subtype == 'NUMBER':
+                return float(token.value)
+            if token.subtype == 'LOGICAL':
+                return token.value.upper() == 'TRUE'
+        if token.type == 'FUNC' and token.subtype == 'OPEN':
+            name = token.value[:-1].upper()
+            args = []
+            while pos < len(tokens):
+                args.append(expression())
+                sep = tokens[pos]
+                pos += 1
+                if sep.type == 'FUNC' and sep.subtype == 'CLOSE':
+                    break
+                if sep.type != 'SEP' or sep.subtype != 'ARG':
+                    raise ValueError(f'不支持的外部公式：{formula}')
+            if name == 'VLOOKUP' and len(args) == 4 and args[3] in (False, 0):
+                key, table, col, _ = args
+                if not isinstance(table, Range) or int(col) != col:
+                    raise ValueError('VLOOKUP 参数无效')
+                a,b,c,d = table.bounds
+                if not 1 <= col <= c-a+1:
+                    raise ValueError('VLOOKUP 列索引越界')
+                for row in range(b,d+1):
+                    candidate = view.value(table.sheet, f'{get_column_letter(a)}{row}')
+                    if str(candidate).casefold() == str(scalar(key)).casefold():
+                        return view.value(table.sheet, f'{get_column_letter(a+int(col)-1)}{row}')
+                raise ValueError(f'VLOOKUP 未找到工厂：{key}')
+            if name == 'SUMIFS' and len(args) == 3:
+                amounts, criteria, key = args
+                if not isinstance(amounts, Range) or not isinstance(criteria, Range):
+                    raise ValueError('SUMIFS 范围无效')
+                a,b,c,d = amounts.bounds
+                e,f,g,h = criteria.bounds
+                if (c-a,d-b) != (g-e,h-f):
+                    raise ValueError('SUMIFS 范围大小不一致')
+                total = 0.0
+                for dy in range(d-b+1):
+                    for dx in range(c-a+1):
+                        criterion = view.value(criteria.sheet, f'{get_column_letter(e+dx)}{f+dy}')
+                        if str(criterion).casefold() == str(scalar(key)).casefold():
+                            total += number(view.value(amounts.sheet, f'{get_column_letter(a+dx)}{b+dy}'))
+                return total
+            if name == 'SUM':
+                return sum(number(v) for arg in args for row in (arg.values() if isinstance(arg, Range) else [[arg]]) for v in row)
+        raise ValueError(f'未支持的鲜冻品外部公式：{formula}')
+
+    result = number(expression())
+    if pos != len(tokens):
+        raise ValueError(f'未支持的鲜冻品外部公式：{formula}')
+    return result
+
+
+def _summary_formula_caches(ws, replacements, cached_ws):
+    """Refresh only local totals depending on replaced values; retain formulas."""
+    import ast
+    import operator
+    from openpyxl.formula import Tokenizer
+    from openpyxl.utils.cell import range_boundaries
+    formulas = {c.coordinate: c.value for row in ws for c in row
+                if c.data_type == 'f' and isinstance(c.value, str) and c.coordinate not in replacements}
+    tokens = {coord: [t for t in Tokenizer(f).items if t.type != 'WHITE-SPACE'] for coord, f in formulas.items()}
+
+    def coordinates(ref):
+        if '!' in ref:
+            name, ref = ref.rsplit('!', 1)
+            if name.strip("'") != ws.title:
+                return []
+        if not re.fullmatch(r'\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?', ref, re.I):
+            return []
+        a,b,c,d = range_boundaries(ref.upper())
+        return [f'{get_column_letter(x)}{y}' for y in range(b,d+1) for x in range(a,c+1)]
+
+    dependencies = {coord: {ref for t in items if t.subtype == 'RANGE' for ref in coordinates(t.value)}
+                    for coord, items in tokens.items()}
+    affected = set(replacements)
+    while True:
+        extra = {coord for coord, refs in dependencies.items() if refs & affected} - affected
+        if not extra:
+            break
+        affected.update(extra)
+    results = dict(replacements)
+    visiting = set()
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+    def numeric(value):
+        if value is None:
+            return 0.0
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            raise ValueError(f'汇总合计引用了非数值：{value!r}')
+        return value
+
+    def cell_value(coord):
+        if coord in results:
+            return results[coord]
+        if coord not in affected:
+            return cached_ws[coord].value
+        if coord in visiting:
+            raise ValueError(f'汇总内部循环引用：{coord}')
+        visiting.add(coord)
+        variables, parts = {}, []
+        for t in tokens[coord]:
+            if t.subtype == 'RANGE':
+                refs = coordinates(t.value)
+                if not refs:
+                    raise ValueError(f'汇总!{coord} 合计包含不支持的引用：{t.value}')
+                key = f'r{len(variables)}'
+                values = [cell_value(ref) for ref in refs]
+                variables[key] = values if ':' in t.value else values[0]
+                parts.append(key)
+            elif t.type == 'FUNC':
+                if t.subtype == 'OPEN' and t.value.upper() != 'SUM(':
+                    raise ValueError(f'汇总!{coord} 合计函数暂不支持：{t.value}')
+                parts.append('SUM(' if t.subtype == 'OPEN' else ')')
+            elif t.type in ('OPERATOR-INFIX', 'OPERATOR-PREFIX', 'PAREN', 'SEP') or t.subtype == 'NUMBER':
+                parts.append(t.value)
+            else:
+                raise ValueError(f'汇总!{coord} 合计公式暂不支持：{formulas[coord]}')
+
+        def calculate(node):
+            if isinstance(node, ast.Expression):
+                return calculate(node.body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.Name) and node.id in variables:
+                return variables[node.id]
+            if isinstance(node, ast.BinOp) and type(node.op) in ops:
+                return ops[type(node.op)](numeric(calculate(node.left)), numeric(calculate(node.right)))
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                return numeric(calculate(node.operand)) * (-1 if isinstance(node.op, ast.USub) else 1)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'SUM' and not node.keywords:
+                total = 0.0
+                for arg in node.args:
+                    value = calculate(arg)
+                    for item in value if isinstance(value, list) else [value]:
+                        if isinstance(item, str) and item.startswith('#'):
+                            raise ValueError(f'汇总合计引用错误：{item}')
+                        if isinstance(item, (int, float)) and not isinstance(item, bool):
+                            total += numeric(item)
+                return total
+            raise ValueError(f'汇总!{coord} 合计公式暂不支持：{formulas[coord]}')
+
+        results[coord] = numeric(calculate(ast.parse(''.join(parts), mode='eval')))
+        visiting.remove(coord)
+        return results[coord]
+
+    for coord in affected:
+        cell_value(coord)
+    return {coord: value for coord, value in results.items() if coord not in replacements}
+
+
+def _materialize_factory_comparison(source, fresh_bytes, period, reference_source=None):
+    """Patch only target cells in 汇总's XML; preserve all other ZIP parts."""
+    import posixpath
+    import zipfile
+    import xml.etree.ElementTree as ET
+    from urllib.parse import unquote
+    from openpyxl.formula import Tokenizer
+    source_bytes = _source_bytes(source)
+    comparison = load_workbook(io.BytesIO(source_bytes), keep_links=True, data_only=False)
+    fresh = load_workbook(io.BytesIO(fresh_bytes), keep_links=False, data_only=True)
+    reference = load_workbook(io.BytesIO(_source_bytes(reference_source)), keep_links=False, data_only=True) if reference_source is not None else None
+    try:
+        if '汇总' not in comparison:
+            raise ValueError('各厂原料比较表中未找到“汇总”工作表。')
+        books = {str(i) for i, link in enumerate(comparison._external_links, 1)
+                 if '鲜冻品占比' in unquote(link.file_link.Target)}
+        view = _FreshComparisonView(fresh, reference)
+        replacements = {}
+        for row in comparison['汇总']:
+            for cell in row:
+                if cell.data_type != 'f' or not isinstance(cell.value, str):
+                    continue
+                refs = [t.value for t in Tokenizer(cell.value).items if t.subtype == 'RANGE']
+                identifiers = {m[1] for ref in refs for m in re.finditer(r'\[([^]]+)\]', ref)}
+                named = {book for book in identifiers if '鲜冻品占比' in unquote(book)}
+                if not identifiers.intersection(books | named):
+                    continue
+                try:
+                    replacements[cell.coordinate] = _eval_external_formula(cell.value, view, target_books=books | named)
+                except Exception as exc:
+                    raise ValueError(f'{period} 汇总!{cell.coordinate} 回填失败：{exc}') from exc
+        if not replacements:
+            raise ValueError('汇总 sheet 中未发现指向鲜冻品占比工作簿的外部公式。')
+        cached = load_workbook(io.BytesIO(source_bytes), keep_links=False, data_only=True)
+        try:
+            caches = _summary_formula_caches(comparison['汇总'], replacements, cached['汇总'])
+        finally:
+            cached.close()
+        ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+        rel_ns = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+        output = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(source_bytes)) as original, zipfile.ZipFile(output, 'w') as updated:
+            workbook = ET.fromstring(original.read('xl/workbook.xml'))
+            rels = {r.attrib['Id']: r.attrib['Target'] for r in ET.fromstring(original.read('xl/_rels/workbook.xml.rels'))}
+            sheet = next(s for s in workbook.find('s:sheets', ns) if s.attrib['name'] == '汇总')
+            target = rels[sheet.attrib[rel_ns + 'id']]
+            target = target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/' + target)
+            xml = original.read(target).decode('utf-8')
+            # Surgical XML replacement avoids openpyxl's workbook-wide rewriting,
+            # including extension metadata and caches on untouched worksheets.
+            def patch_cell(match):
+                tag = match.group(0)
+                coord = re.search(r'\br="([^"]+)"', tag).group(1)
+                if coord not in replacements and coord not in caches:
+                    return tag
+                if coord in replacements:
+                    tag = re.sub(r'<f\b[^>]*(?:/>|>.*?</f>)', '', tag, flags=re.S)
+                tag = re.sub(r'<v\b[^>]*(?:/>|>.*?</v>)', '', tag, flags=re.S)
+                opening, body = tag.split('>', 1)
+                opening = re.sub(r'\s+t="[^"]*"', '', opening)
+                tag = opening + '>' + body
+                return tag.replace('</c>', f'<v>{(replacements if coord in replacements else caches)[coord]!r}</v></c>')
+            xml = re.sub(r'<c\b[^>]*(?<!/)>.*?</c>', patch_cell, xml, flags=re.S)
+            changed_parts = {target: xml.encode('utf-8')}
+            if 'xl/calcChain.xml' in original.namelist():
+                chain = original.read('xl/calcChain.xml').decode('utf-8')
+                source_sheet_id = None
+                output_sheet_id = None
+                def patch_chain(match):
+                    nonlocal source_sheet_id, output_sheet_id
+                    tag = match.group(0)
+                    attrs = ET.fromstring(tag).attrib
+                    source_sheet_id = attrs.get('i', source_sheet_id)
+                    if source_sheet_id == sheet.attrib['sheetId'] and attrs.get('r') in replacements:
+                        return ''
+                    if 'i' not in attrs and source_sheet_id != output_sheet_id:
+                        tag = tag.replace('/>', f' i="{source_sheet_id}"/>')
+                    output_sheet_id = source_sheet_id
+                    return tag
+                chain = re.sub(r'<c\b[^>]*/>', patch_chain, chain)
+                changed_parts['xl/calcChain.xml'] = chain.encode('utf-8')
+            for part in original.infolist():
+                updated.writestr(part, changed_parts.get(part.filename, original.read(part.filename)))
+            updated.comment = original.comment
+        return output.getvalue(), len(replacements)
+    finally:
+        comparison.close()
+        fresh.close()
+        if reference is not None:
+            reference.close()
+
+
 def _market_price_override_for(plant_code: str, kind: str, market_price_profile=None, scope: str = "普通"):
     lookup = (market_price_profile or {}).get("lookup") or {}
     plant = normalize_plant_code(plant_code)
@@ -4497,9 +4936,12 @@ def _spec_group_fn_for_kind(kind: str):
     return _other_spec_group
 
 
+LEG_FACTORY_RATIO_HEADERS = ("无规格", "110G", "120g以上", "120-170g", "170-220")
+
+
 def _spec_headers_for_kind(kind: str):
     if kind == "腿肉":
-        return ["无规格", "110G", "120g以上", "120-170g", "170-220"]
+        return list(LEG_FACTORY_RATIO_HEADERS)
     if kind == "胸肉":
         return ["无规格", "120G以上", "180g以上", "200g", "220g以上", "260g以上", "170-220g", "220-260g", "200-300", "220-300", "260-300g", "300g"]
     return ["无规格"]
@@ -4732,6 +5174,14 @@ LEG_BASELINE_EXCLUDED_PLANTS = frozenset()
 
 
 def _leg_ratio_maps(month_amounts: dict, q_amounts: dict, headers: list[str]):
+    """Build both periods from the supplied quantity maps.
+
+    The Q2-Q4 baseline is deliberately rebuilt from the uploaded Q source;
+    values from a reference workbook or an exported comparison sheet are not
+    used as a replacement.  Unlisted buckets such as 150g以上 and 200-300
+    remain in the denominator while the five fixed factory columns below are
+    always emitted.
+    """
     month_ratios = _ratio_from_amounts(
         month_amounts,
         headers,
@@ -5122,7 +5572,7 @@ def _fill_bre_ratio_sheet(ws, part_df: pd.DataFrame, month_amounts: dict, q_amou
 
 
 def _fill_leg_plant_sheet(ws, month_spec_amounts: dict, q_spec_amounts: dict, month_label: str, baseline_label: str):
-    headers = _spec_headers_for_kind("腿肉")
+    headers = list(LEG_FACTORY_RATIO_HEADERS)
     plant_slots = ["BB2", "BB1", "LY", "DL", "合计"]
     month_ratios, q_ratios = _leg_ratio_maps(month_spec_amounts, q_spec_amounts, headers)
     month_label_text = _month_text(month_label)
@@ -5470,7 +5920,8 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
                     }
                 )
 
-            if m_other_tsc is not None or q_other_tsc is not None:
+            if (m_other_tsc is not None or q_other_tsc is not None
+                    or "其他-全翅TSC" in mx.sheet_names or "其他-全翅TSC" in qx.sheet_names):
                 m_rows_raw, m_map_code = parse_tsc(m_other_tsc) if m_other_tsc is not None else ([], {})
                 q_rows_raw, q_map_code = parse_tsc(q_other_tsc) if q_other_tsc is not None else ([], {})
                 m_total_rows = _extract_total_impact_rows(mf, "其他")
@@ -5511,6 +5962,8 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
                         "month_total_impact_map": _index_total_impact_rows(m_total_rows),
                     }
                 )
+
+                _merge_full_wing_record(other_records[-1], mf, qf, mx, qx)
 
             if m_special_tsc is not None and m_special_part is not None:
                 m_rows_raw, m_map_code = parse_tsc(m_special_tsc)
@@ -5707,14 +6160,29 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
         )
         out_name = f"鲜冻品占比-{period}.xlsx"
         out_bytes = out.getvalue()
+        comparison_out_bytes, comparison_replaced_count = _materialize_factory_comparison(
+            factory_material_file,
+            out_bytes,
+            period,
+            reference_source=material_spec_file,
+        )
+        comparison_out_name = f"各厂原料比较表{period}VSQ4-回填.xlsx"
 
         st.download_button(
-            "下载结果",
+            "下载鲜冻品占比结果",
             data=out_bytes,
             file_name=out_name,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
         )
+        st.download_button(
+            "下载各厂原料比较表（汇总已回填）",
+            data=comparison_out_bytes,
+            file_name=comparison_out_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+        run_meta["comparison_writeback_cells"] = comparison_replaced_count
 
         run_meta["status"] = "success"
         run_meta["elapsed_sec"] = round(perf_counter() - run_timer, 3)
@@ -5733,7 +6201,7 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
         raise
     finally:
         _clear_source_caches()
-    return {key: value for key, value in locals().items() if key in ("period", "out_name", "out_bytes", "leg_audit", "bre_audit", "other_audit", "special_audit", "leg_records", "bre_records", "other_records", "special_records", "material_spec_profile")}
+    return {key: value for key, value in locals().items() if key in ("period", "out_name", "out_bytes", "comparison_out_name", "comparison_out_bytes", "comparison_replaced_count", "leg_audit", "bre_audit", "other_audit", "special_audit", "leg_records", "bre_records", "other_records", "special_records", "material_spec_profile")}
 
 
 
@@ -5807,7 +6275,12 @@ def calculate_batch(month_files, q_files, material_spec_file, comparisons, marke
             st.dataframe(cumulative)
             st.subheader('累计鲜冻品结构（耗用量加权）')
             st.dataframe(ratios)
-            data = batch_archive([(r['out_name'], r['out_bytes']) for r in results],
+            archive_files = []
+            for result in results:
+                archive_files.append((result['out_name'], result['out_bytes']))
+                if result.get('comparison_out_bytes'):
+                    archive_files.append((result['comparison_out_name'], result['comparison_out_bytes']))
+            data = batch_archive(archive_files,
                                  {'累计绩效': cumulative, '累计鲜冻结构': ratios, '累计规格结构': cumulative_spec_ratios(specs), '逐月物料绩效': pd.concat(performance, ignore_index=True) if performance else pd.DataFrame(), '逐月鲜冻量': pd.DataFrame(amounts), '导入清单': pd.DataFrame(manifest)})
             st.download_button('下载全部月份及累计汇总', data=data, file_name='鲜冻品多月结果.zip', mime='application/zip')
     except Exception as exc:
