@@ -18,6 +18,57 @@ SPEC.loader.exec_module(APP)
 
 
 class FreshFrozenExportHelperTests(unittest.TestCase):
+    def test_current_quarter_cost_survives_missing_baseline_part_detail(self):
+        mat = "39000441"
+        month_actual = {"修行后原料": mat, "行类型": "Q3实际单价", "半成品入库量": 15,
+                        "使用半成品规格": "鸡去皮修型腿排/77-87g"}
+        baseline_actual = {"修行后原料": mat, "行类型": "Q4实际单价", "半成品入库量": 10}
+        total = {"修行后原料": mat, "行类型": "对半成品成本的影响", "影响口径": "总成本",
+                 "修形前原料综合耗用单价": -2, "修形利用率": 1, "损耗率": 0,
+                 "半成品修形人工成本": 1, "半成品总成本": 0, "半成品入库量": 15}
+        record = {
+            "plant": "BB2", "q_label": "Q4", "month_tsc_rows": [month_actual, total],
+            "q_tsc_rows": [baseline_actual], "month_part_rows": [{"修行后原料": mat}],
+            "q_part_rows": [], "allowed_mats": {mat}, "market_impact_map": {},
+            "fallback_actual_map": {}, "calculation_kind_map": {}, "product_family_map": {},
+            "month_total_impact_map": {mat: total},
+        }
+
+        APP._validate_part_material_coverage([record], "Q4", "腿肉")
+        audit = APP.build_audit_detail([record], "26Q3", "Q4", "腿肉")
+
+        self.assertEqual(record["allowed_mats"], {mat})
+        self.assertEqual(audit["修行后原料"].tolist(), [mat])
+        self.assertEqual(audit["是否纳入综合影响"].tolist(), ["是"])
+        self.assertEqual(audit["26Q3月产量"].tolist(), [15.0])
+
+    def test_zero_cost_impact_keeps_valid_market_gap(self):
+        impact = {key: 0.0 for key in APP.TOTAL_IMPACT_METRIC_KEYS}
+        market = {"39000441": {"market_unit_impact": -1.25}}
+
+        self.assertAlmostEqual(
+            APP._calc_market_gap("腿肉", 0.0, market, "39000441", 15.0, 0.0, impact),
+            -18.75,
+        )
+        self.assertEqual(
+            APP._calc_market_gap("腿肉", 0.0, market, "39000441", 15.0, 0.0,
+                                 {**impact, "新增无基期": True}),
+            0.0,
+        )
+
+    def test_quarter_current_actual_row_is_selected_before_25_year_baseline(self):
+        md = {
+            "25年实际单价": [{"行类型": "25年实际单价", "综合单价": 25.0}],
+            "Q3实际单价": [{"行类型": "Q3实际单价", "综合单价": 3.0}],
+        }
+        qd = {"Q4实际单价": [{"行类型": "Q4实际单价", "综合单价": 4.0}]}
+        current, previous = APP.select_actual_rows(md, qd, "Q4")
+        material, _, _ = APP.select_material_rows(md, qd, "Q4")
+        self.assertEqual(current["综合单价"], 3.0)
+        self.assertEqual(material["综合单价"], 3.0)
+        self.assertEqual(previous["综合单价"], 4.0)
+        self.assertTrue(APP._has_month_actual_rows(md["Q3实际单价"]))
+
     def test_leg_factory_ratios_exclude_80g_from_month_and_baseline_denominators(self):
         headers = ["无规格", "110G", "120g以上", "120-170g", "170-220"]
         month = {"BB2": {"80g": 100.0, "无规格": 20.0, "120g以上": 30.0, "120-170g": 40.0, "170-220": 10.0}}

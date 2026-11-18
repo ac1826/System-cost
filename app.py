@@ -29,6 +29,10 @@ TSC_COST_DISPLAY_COLS = [
     '半成品总成本',
 ]
 
+TSC_BYPRODUCT_EVIDENCE_COLS = [
+    '规格外占比', '淤血断骨占比', '规格外系数', '淤血断骨系数',
+]
+
 DEFAULT_MONTH_LABEL = '11月'
 DEFAULT_QUARTER_LABEL = 'Q3'
 VALID_QUARTER_LABELS = {'Q1', 'Q2', 'Q3', 'Q4'}
@@ -58,6 +62,226 @@ TSC_REFERENCE_METRIC_KEYS = [
     '半成品总成本',
 ]
 FIXED_OTHER_SCRAP_FACTORS = {}
+
+LEG_TSC_SPECS = [
+    '无规格', '80g', '110G', '120g以上', '150g以上',
+    '120-170g', '170-220', '245-285g', '其他规格',
+]
+BREAST_TSC_SPECS = [
+    '无规格', '180g以上', '180-220g', '200g', '220g以上', '220-260g',
+    '260g以上', '200-300', '220-300', '260-300g', '300g', '170-220g',
+    '其他规格',
+]
+TSC_USAGE_SPECS = {
+    '腿肉': LEG_TSC_SPECS,
+    '胸肉': BREAST_TSC_SPECS,
+    '特殊': BREAST_TSC_SPECS,
+    '其他': [],
+}
+BUILTIN_TSC_CATEGORIES = {'腿肉', '胸肉', '其他', '特殊'}
+INVALID_EXCEL_SHEET_CHARS = re.compile(r'[\\/*?:\[\]]')
+
+
+def _tsc_layout_category(category):
+    category = str(category or '').strip()
+    return category if category in BUILTIN_TSC_CATEGORIES else '其他'
+
+
+def _validate_output_category(category):
+    category = str(category or '').strip()
+    if not category:
+        raise ValueError('特殊分类不能为空白')
+    if INVALID_EXCEL_SHEET_CHARS.search(category):
+        raise ValueError(f'特殊分类“{category}”包含 Excel 工作表非法字符 \\ / * ? : [ ]')
+    if len(category) > 31 or len(f'{category}TSC') > 31:
+        raise ValueError(f'特殊分类“{category}”过长：分类名加 TSC 后不能超过 31 个字符')
+    return category
+
+
+def _is_custom_category(category):
+    category = str(category or '').strip()
+    return bool(category) and category not in BUILTIN_TSC_CATEGORIES
+
+
+def _include_detail_material(material_no, category):
+    """Allow explicit custom groups such as 全翅分割 alongside 3900 materials."""
+    material_no = _normalize_mat(material_no)
+    return str(material_no).startswith('3900') or _is_custom_category(category)
+
+
+def _deduplicate_synthetic_labor_rows(labor_rows, category):
+    """Keep one complete labor summary row for each custom synthetic material."""
+    if (
+        labor_rows is None
+        or labor_rows.empty
+        or not _is_custom_category(category)
+        or '物料号' not in labor_rows.columns
+    ):
+        return labor_rows.copy() if labor_rows is not None else labor_rows
+
+    out = labor_rows.copy()
+    normalized = out['物料号'].apply(_normalize_mat)
+    is_synthetic = ~normalized.astype(str).str.startswith('3900')
+    repeated_synthetic = is_synthetic & normalized.duplicated(keep='first')
+    return out.loc[~repeated_synthetic].copy()
+
+
+def _fresh_frozen_from_desc(value):
+    text = _clean_colname(value) if value is not None else ''
+    if '冻品' in text or text.endswith('冻'):
+        return '冻品'
+    if '鲜品' in text or text.endswith('鲜'):
+        return '鲜品'
+    return None
+
+
+SELF_PROCESSED_BUCKET = '自加工（鲜冻未区分）'
+
+
+def _raw_usage_kind(metadata, description):
+    """Prefer explicit fresh/frozen evidence; never guess it for self-processing."""
+    kind = metadata.get('fresh_frozen') or _fresh_frozen_from_desc(description)
+    if kind:
+        return kind
+    if '自加工' in str(description or '') or '自加工' in str(metadata.get('description', '')):
+        return SELF_PROCESSED_BUCKET
+    return None
+
+
+def _normalize_spec_text(value):
+    if value is None or pd.isna(value):
+        return ''
+    text = str(value).strip().replace('～', '-').replace('—', '-').replace('–', '-')
+    text = re.sub(r'\s+', '', text)
+    return text.lower()
+
+
+def _normalize_spec_bucket(category, spec_value, raw_desc=''):
+    category = _tsc_layout_category(category)
+    specs = TSC_USAGE_SPECS.get(category, [])
+    if not specs:
+        return ''
+    source = _normalize_spec_text(spec_value)
+    if not source:
+        source = _normalize_spec_text(raw_desc)
+    aliases = {
+        '无规格': {'无规格', '无规', '不限规格'},
+        '80g': {'80g', '80克'},
+        '110G': {'110g', '110克'},
+        '120g以上': {'120g以上', '120克以上', '≥120g', '120g+'},
+        '150g以上': {'150g以上', '150克以上', '≥150g', '150g+'},
+        '120-170g': {'120-170g', '120-170克'},
+        '170-220': {'170-220', '170-220g', '170-220克'},
+        '245-285g': {'245-285g', '245-285克'},
+        '180g以上': {'180g以上', '180克以上', '≥180g', '180g+'},
+        '180-220g': {'180-220g', '180-220克'},
+        '200g': {'200g', '200克'},
+        '220g以上': {'220g以上', '220克以上', '≥220g', '220g+'},
+        '220-260g': {'220-260g', '220-260克'},
+        '260g以上': {'260g以上', '260克以上', '≥260g', '260g+'},
+        '200-300': {'200-300', '200-300g', '200-300克'},
+        '220-300': {'220-300', '220-300g', '220-300克'},
+        '260-300g': {'260-300g', '260-300克'},
+        '300g': {'300g', '300克'},
+        '170-220g': {'170-220g', '170-220克'},
+    }
+    for spec in specs:
+        if spec == '其他规格':
+            continue
+        normalized_aliases = {_normalize_spec_text(v) for v in aliases.get(spec, {spec})}
+        if source in normalized_aliases:
+            return spec
+        if any(a and a in source for a in sorted(normalized_aliases, key=len, reverse=True)):
+            return spec
+    return '其他规格'
+
+
+def _tsc_matrix_columns(category):
+    category = _tsc_layout_category(category)
+    specs = TSC_USAGE_SPECS.get(category, [])
+    if category == '其他':
+        return ['鲜品', '冻品', SELF_PROCESSED_BUCKET, '鲜冻品合计']
+    columns = []
+    for kind in ('鲜品', '冻品'):
+        columns.extend(f'{kind}|{spec}' for spec in specs)
+        columns.append(f'{kind}合计')
+    columns.extend([SELF_PROCESSED_BUCKET, '累计'])
+    return columns
+
+
+def _load_raw_spec_metadata(tsc_file):
+    """Read 原料号 -> category/spec/description/fresh-frozen from 原料规格."""
+    try:
+        df = pd.read_excel(_as_bytes_io(tsc_file), sheet_name='原料规格', header=None)
+    except Exception:
+        return {}
+    header_row = None
+    header_map = {}
+    for r in range(min(len(df), 30)):
+        values = [_clean_colname(v) for v in df.iloc[r].tolist()]
+        code_col = _find_tsc_header_col(values, ['物料号', '原料号', '物料编码', '原料编码'])
+        spec_col = _find_tsc_header_col(values, ['规格'])
+        if code_col is not None and spec_col is not None:
+            header_row = r
+            header_map = {
+                'code': code_col,
+                'spec': spec_col,
+                'category': _find_tsc_header_col(values, ['分类', '部位']),
+                'desc': _find_tsc_header_col(values, ['原料描述', '物料描述', '原料名称', '物料名称']),
+                'fresh_frozen': _find_tsc_header_col(values, ['鲜冻属性', '鲜冻品', '鲜冻']),
+            }
+            break
+    if header_row is None:
+        return {}
+    out = {}
+    for r in range(header_row + 1, len(df)):
+        code = _normalize_mat(df.iat[r, header_map['code']])
+        if not code:
+            continue
+        desc_col = header_map.get('desc')
+        ff_col = header_map.get('fresh_frozen')
+        desc = '' if desc_col is None or pd.isna(df.iat[r, desc_col]) else str(df.iat[r, desc_col]).strip()
+        ff_value = '' if ff_col is None or pd.isna(df.iat[r, ff_col]) else str(df.iat[r, ff_col]).strip()
+        category_col = header_map.get('category')
+        category = '' if category_col is None or pd.isna(df.iat[r, category_col]) else str(df.iat[r, category_col]).strip()
+        spec_val = df.iat[r, header_map['spec']]
+        out[code] = {
+            'category': category,
+            'spec': '' if pd.isna(spec_val) else str(spec_val).strip(),
+            'description': desc,
+            'fresh_frozen': _fresh_frozen_from_desc(ff_value) or _fresh_frozen_from_desc(desc),
+        }
+    return out
+
+
+def _aggregate_tsc_usage_rows(rows, category, raw_metadata=None, raw_desc_map=None):
+    """Aggregate positive raw usage into stable fresh/frozen specification keys."""
+    raw_metadata = raw_metadata or {}
+    raw_desc_map = raw_desc_map or {}
+    layout_category = _tsc_layout_category(category)
+    matrix_cols = _tsc_matrix_columns(layout_category)
+    qty_by_key = {key: 0.0 for key in matrix_cols}
+    amt_by_key = {key: 0.0 for key in matrix_cols}
+    unknown_fresh_frozen = []
+    for _, row in rows.iterrows():
+        code = _normalize_mat(row.get('原料号_raw', row.get('原料号', '')))
+        qty = float(row.get('正向数量', 0) or 0)
+        amt = float(row.get('正向金额', 0) or 0)
+        if qty <= 0 or code == '人工费用':
+            continue
+        meta = raw_metadata.get(code, {})
+        desc = raw_desc_map.get(code, '') or meta.get('description', '')
+        kind = _raw_usage_kind(meta, desc)
+        if not kind:
+            unknown_fresh_frozen.append((code, desc))
+            continue
+        key = kind if layout_category == '其他' or kind == SELF_PROCESSED_BUCKET else f'{kind}|{_normalize_spec_bucket(layout_category, meta.get("spec"), desc)}'
+        qty_by_key[key] = qty_by_key.get(key, 0.0) + qty
+        amt_by_key[key] = amt_by_key.get(key, 0.0) + amt
+    if unknown_fresh_frozen:
+        details = '；'.join(f'{code}（{desc or "无描述"}）' for code, desc in unknown_fresh_frozen)
+        raise ValueError(f'以下原料无法识别鲜品/冻品属性，已阻止导出：{details}')
+    return qty_by_key, amt_by_key
 
 
 def _is_display_number(val):
@@ -135,7 +359,18 @@ with st.sidebar:
     file_q3 = st.file_uploader('系统成本', type=['xlsx'])
     file_map = st.file_uploader('半成品对应成品.xlsx', type=['xlsx'])
     file_market_price = st.file_uploader('行情价', type=['xlsx'])
-    file_byproduct_factor = st.file_uploader('系数表', type=['xlsx'])
+    file_byproduct_fixed = st.file_uploader(
+        '单一固定系数表（旧三列表）',
+        type=['xlsx'],
+        key='byproduct_fixed_factor',
+        help='物料号、物料描述、系数。腿肉、胸肉及旧单系数规则使用此表。'
+    )
+    file_byproduct_dual = st.file_uploader(
+        '双系数表（规格外/淤血断骨）',
+        type=['xlsx'],
+        key='byproduct_dual_factor',
+        help='必须包含物料号、规格外系数、淤血断骨系数三列。双系数表优先于单一固定系数表。'
+    )
 
 def _find_header_row(df, keyword):
     keyword = _clean_colname(keyword)
@@ -390,17 +625,85 @@ def _get_tsc_lookup_context(df):
 def _load_rawlist(rawlist_file):
     sheets = pd.read_excel(rawlist_file, sheet_name=None)
     frames = []
-    for df in sheets.values():
+    for sheet_name, df in sheets.items():
         df = df.copy()
         df.columns = [_clean_colname(c) for c in df.columns]
         if '原料号' in df.columns and '部位' in df.columns:
-            frames.append(df[['原料号', '部位']])
+            if '原料描述' not in df.columns:
+                df['原料描述'] = ''
+            if '特殊分类' not in df.columns:
+                df['特殊分类'] = ''
+            frames.append(df[['原料号', '原料描述', '部位', '特殊分类']])
     if not frames:
-        return pd.DataFrame(columns=['原料号', '部位'])
+        return pd.DataFrame(columns=['原料号', '原料描述', '部位', '特殊分类'])
     raw = pd.concat(frames, ignore_index=True)
     raw['原料号'] = raw['原料号'].apply(_normalize_mat)
+    raw['原料描述'] = raw['原料描述'].fillna('').astype(str).str.strip()
     raw['部位'] = raw['部位'].fillna('').astype(str).str.strip()
+    raw['特殊分类'] = raw['特殊分类'].fillna('').astype(str).str.strip()
+    conflict_rows = []
+    for material_no, group in raw.groupby('原料号', dropna=False):
+        categories = sorted({v for v in group['特殊分类'] if v})
+        if len(categories) > 1:
+            conflict_rows.append(f'{material_no}: {" / ".join(categories)}')
+    if conflict_rows:
+        raise ValueError(f'原料清单存在同一物料号的分类冲突：{"；".join(conflict_rows)}')
+    for category in sorted({v for v in raw['特殊分类'] if v}):
+        _validate_output_category(category)
+    raw['_has_custom_category'] = raw['特殊分类'].ne('')
+    raw = (
+        raw.sort_values('_has_custom_category')
+        # A synthetic group key may intentionally repeat with different
+        # descriptions, e.g. seven rows named 全翅分割.  Keep those rows so
+        # each source material can be matched and consolidated.
+        .drop_duplicates(subset=['原料号', '原料描述'], keep='last')
+        .drop(columns=['_has_custom_category'])
+        .reset_index(drop=True)
+    )
     return raw
+
+
+def _apply_rawlist_group_rules(df, rawlist):
+    """Replace source material ids with synthetic group keys by exact description."""
+    if df.empty or rawlist.empty or '原料描述' not in rawlist.columns:
+        return df
+    source_ids = set(df['物料号'].apply(_normalize_mat))
+    rules = rawlist[
+        rawlist['特殊分类'].fillna('').astype(str).str.strip().ne('')
+        & rawlist['原料描述'].fillna('').astype(str).str.strip().ne('')
+        & ~rawlist['原料号'].apply(_normalize_mat).isin(source_ids)
+    ].copy()
+    if rules.empty:
+        return df
+
+    description_to_materials = {}
+    source_headers = df[
+        df['物料描述'].fillna('').astype(str).str.strip().ne('')
+    ][['物料号', '物料描述']].drop_duplicates()
+    for _, row in source_headers.iterrows():
+        description_to_materials.setdefault(_clean_colname(row['物料描述']), set()).add(
+            _normalize_mat(row['物料号'])
+        )
+
+    source_to_group = {}
+    conflicts = []
+    for _, rule in rules.iterrows():
+        group_key = _normalize_mat(rule['原料号'])
+        description_key = _clean_colname(rule['原料描述'])
+        for source_material in description_to_materials.get(description_key, set()):
+            existing = source_to_group.get(source_material)
+            if existing and existing != group_key:
+                conflicts.append(f'{source_material}: {existing} / {group_key}')
+            source_to_group[source_material] = group_key
+    if conflicts:
+        raise ValueError(f'原料清单的描述汇总规则存在冲突：{"；".join(sorted(set(conflicts)))}')
+    if not source_to_group:
+        return df
+
+    out = df.copy()
+    normalized = out['物料号'].apply(_normalize_mat)
+    out['物料号'] = normalized.map(source_to_group).fillna(normalized)
+    return out
 
 
 def _category_from_part(part):
@@ -411,21 +714,34 @@ def _category_from_part(part):
     return '其他'
 
 
+def _calculation_category_from_rawlist(part, special_category=''):
+    custom_category = str(special_category or '').strip()
+    return _validate_output_category(custom_category) if custom_category else _category_from_part(part)
+
+
 def _tsc_sheet_name_for_category(category):
+    category = str(category or '').strip()
     return {
         '腿肉': '腿肉TSC',
         '胸肉': '胸肉TSC',
         '其他': '其他TSC',
-    }.get(str(category).strip(), '胸肉TSC')
+        '特殊': '特殊TSC',
+    }.get(category, f'{category}TSC')
 
 
-def _scrap_factor_for_other_desc(desc, material_no=''):
+def _scrap_factor_for_other_desc(desc, material_no='', default=1.00):
     s = str(desc or '').strip()
     mat = _normalize_mat(material_no)
     if mat == '31003117' or '鸡背肉/B级品' in s:
         return 0.20
     if mat == '31003835' or '鸡背肉/5-14g' in s:
         return 0.70
+    if '胸' in s and '碎' in s:
+        return 0.70
+    if '腿' in s and '碎' in s:
+        return 0.95
+    if '地角料' in s:
+        return 1.00
     if '鸡小胸' in s:
         return 0.70
     if '翅中' in s:
@@ -438,7 +754,72 @@ def _scrap_factor_for_other_desc(desc, material_no=''):
         return 0.80
     if '猪' in s:
         return 1.00
-    return 1.00
+    return default
+
+
+def _byproduct_type_from_desc(desc, material_no='', product_desc=''):
+    """Classify negative byproducts using descriptions, never template mappings."""
+    s = str(desc or '').strip()
+    product = str(product_desc or '').strip()
+    if any(k in s for k in ('规格外', '超规格', '外形不符', '规格不符', '不符合规格', 'B级品', 'B极品')):
+        return '规格外'
+    if any(k in s for k in ('淤血', '断骨')):
+        return '淤血断骨'
+    bone_in_cues = (
+        '带骨', '全翅', '鸡翅', '翅中', '翅根', '翅尖', '琵琶腿', '鸡腿',
+        '鸭翅', '鸭腿', '鸡爪', '凤爪', '鸡架', '鸭架', '排骨',
+    )
+    if any(k in product for k in bone_in_cues):
+        return '规格外'
+    return None
+
+
+def _priced_byproduct_profile(v):
+    """One complete priced profile shared by actual cost and the bridge."""
+    qty = v.get('调整后实际量', 0.0)
+    if not qty:
+        return None
+    lines = v.get('副产品计价明细', [])
+    if any(k is None for _, k, _, _ in lines):
+        return None
+    return [(q / qty, k) for q, k, _, _ in lines]
+
+
+def _current_tsc_raw_cost(v, price, util, loss, factor):
+    if not _uses_byproduct_profile_bridge(v['分类']):
+        return _tsc_raw_cost_by(price, util, loss, factor)
+    profile = _priced_byproduct_profile(v)
+    if profile is None or price is None or util in (None, 0):
+        return None
+    return price * (1 - sum(s * k for s, k in profile)) / util
+
+
+def _factor_pair(value, default=None):
+    """Normalize legacy scalar and new two-factor values."""
+    if isinstance(value, dict):
+        spec = _to_optional_float(value.get('规格外'))
+        bone = _to_optional_float(value.get('淤血断骨'))
+        if spec is None:
+            spec = bone
+        if bone is None:
+            bone = spec
+        return {'规格外': spec if spec is not None else default,
+                '淤血断骨': bone if bone is not None else default}
+    val = _to_optional_float(value)
+    if val is None:
+        val = default
+    return {'规格外': val, '淤血断骨': val}
+
+
+def _factor_for_type(value, subtype, default=None):
+    pair = _factor_pair(value, default=default)
+    return pair.get(subtype) if subtype in pair else default
+
+
+def _factor_scalar(value, default=None):
+    pair = _factor_pair(value, default=default)
+    vals = [v for v in pair.values() if v is not None]
+    return sum(vals) / len(vals) if vals else default
 
 
 def _scrap_factor_for_category(category, material_desc='', material_no='', has_negative=True, other_factor=None, material_factor=None):
@@ -448,7 +829,7 @@ def _scrap_factor_for_category(category, material_desc='', material_no='', has_n
         except Exception:
             pass
     cat = str(category).strip()
-    if cat == '其他':
+    if cat not in {'腿肉', '胸肉'}:
         if other_factor not in (None, ''):
             try:
                 return float(other_factor)
@@ -461,6 +842,16 @@ def _scrap_factor_for_category(category, material_desc='', material_no='', has_n
         '腿肉': 0.95,
         '胸肉': 0.70,
     }.get(cat, 1.00)
+
+
+def _uses_byproduct_profile_bridge(category):
+    """Only other/custom categories use the two-profile variance bridge."""
+    return str(category or '').strip() not in {'腿肉', '胸肉', '特殊'}
+
+
+def _should_use_byproduct_profile_bridge(category, reference_profile):
+    """Use profile decomposition only when the reference TSC exposes it."""
+    return _uses_byproduct_profile_bridge(category) and reference_profile is not None
 
 
 def _is_scrap_semi_material(desc):
@@ -579,7 +970,15 @@ def _is_missing_number(val):
 def _has_tsc_reference_metrics(metrics):
     if not metrics:
         return False
-    for key in TSC_REFERENCE_METRIC_KEYS:
+    # A utilization/loss ratio by itself is not proof that historical actual
+    # cost exists. New materials are sometimes carried into the reference
+    # workbook with current ratios plus notes such as “2607新增”. Require a
+    # positive monetary basis before enabling historical differences.
+    for key in (
+        '修形前原料综合耗用单价',
+        '半成品原料成本',
+        '半成品总成本',
+    ):
         val = metrics.get(key)
         if _is_missing_number(val):
             continue
@@ -595,6 +994,107 @@ def _tsc_raw_cost_by(unit_price, util_rate, loss_rate, factor):
     if unit_price is None or util_rate in (None, 0) or loss_rate is None:
         return None
     return (unit_price - (1 - util_rate - loss_rate) * unit_price * factor) / util_rate
+
+
+def _tsc_raw_cost_by_mix(unit_price, util_rate, input_qty, spec_qty,
+                         bone_qty, factor_pair, fallback_factor=None):
+    """Raw cost using separate specification/blood-bone recovery factors."""
+    if unit_price is None or util_rate in (None, 0) or not input_qty:
+        return None
+    pair = _factor_pair(factor_pair, default=fallback_factor)
+    spec_share = (float(spec_qty or 0.0) / float(input_qty))
+    bone_share = (float(bone_qty or 0.0) / float(input_qty))
+    discount = spec_share * float(pair.get('规格外') or 0.0)
+    discount += bone_share * float(pair.get('淤血断骨') or 0.0)
+    return unit_price * (1.0 - discount) / util_rate
+
+
+def _byproduct_bridge(price, util, reference_util, reference_loss,
+                      current_cost, reference_cost, current_profile, reference_profile,
+                      default_factor=1.0):
+    """Match the reference template's price -> utilization -> loss bridge.
+
+    Profiles contain (share of input quantity, valuation coefficient) pairs.
+    None means unavailable; [] means a known zero by-product quantity.
+    """
+    required = (price, util, reference_util, reference_loss, current_cost, reference_cost)
+    if any(_is_missing_number(v) for v in required) or util <= 0 or reference_util <= 0:
+        return None, None, None, '缺少成本或有效利用率'
+    middle_total = 1 - util - reference_loss
+    ref_entries = list(reference_profile or [])
+    cur_entries = list(current_profile or [])
+    ref = [(s, k) for s, k in ref_entries if s > 1e-12]
+    cur = [(s, k) for s, k in cur_entries if s > 1e-12]
+    ref_discount = sum(s * k for s, k in ref)
+
+    # Template AL/AM: reference mix only when BOTH periods have outputs;
+    # otherwise split equally. Keep zero-share entries for their coefficients.
+    if ref and cur:
+        weighted = ref_discount / sum(s for s, _ in ref)
+    else:
+        coefficients = [k for _, k in ref_entries]
+        weighted = sum(coefficients) / len(coefficients) if coefficients else default_factor
+    middle_discount = middle_total * weighted
+
+    cost_a = price * (1 - ref_discount) / reference_util
+    cost_b = price * (1 - middle_discount) / util
+    return cost_a - reference_cost, cost_b - cost_a, current_cost - cost_b, ''
+
+
+def _reference_byproduct_profile(df, row_index, default_factor, factor_pair=None):
+    """Read template's grouped 原料占比 / 原料折价占比 headers, not fixed letters."""
+    groups = {}
+    for r in range(min(row_index, 8)):
+        parent = ''
+        for c in range(df.shape[1]):
+            value = df.iat[r, c]
+            if not _is_missing_number(value):
+                parent = _clean_colname(value)
+            if parent not in {'原料占比', '原料折价占比%', '原料折价占比'} or r + 1 >= len(df):
+                continue
+            subtype = _clean_colname(df.iat[r + 1, c])
+            if subtype in {'规格外', '淤血断骨'}:
+                groups[(parent, subtype)] = c
+    profile = []
+    found = False
+    for subtype in ('规格外', '淤血断骨'):
+        c = groups.get(('原料占比', subtype))
+        if c is None or _is_missing_number(df.iat[row_index, c]):
+            continue
+        found = True
+        share = float(df.iat[row_index, c])
+        kcol = groups.get(('原料折价占比%', subtype), groups.get(('原料折价占比', subtype)))
+        coefficient = default_factor
+        if kcol is not None:
+            parsed = _coerce_factor_value(df.iat[row_index, kcol])
+            if parsed is not None:
+                coefficient = parsed
+        if factor_pair is not None:
+            coefficient = _factor_for_type(factor_pair, subtype, default=coefficient)
+        profile.append((share, coefficient))
+    return profile if found else None
+
+
+def _tsc_price_impact(
+    month_unit,
+    reference_util,
+    reference_loss,
+    reference_raw_cost,
+    factor,
+    diff_unit,
+):
+    """Match the reference workbook's price-first variance bridge."""
+    if diff_unit == 0:
+        return 0.0
+    bridged_cost = _tsc_raw_cost_by(
+        month_unit,
+        reference_util,
+        reference_loss,
+        factor,
+    )
+    if bridged_cost is not None and reference_raw_cost is not None:
+        return bridged_cost - reference_raw_cost
+    return None
 
 
 def _recalculate_tsc_reference_metrics(metrics, factor):
@@ -617,18 +1117,13 @@ def _recalculate_tsc_reference_metrics(metrics, factor):
 
 
 def _tsc_reference_diff(current_value, reference_value):
-    if current_value is None or reference_value is None:
-        return None
-    # Reference workbook formula pattern: IF(reference value > 0, current - reference, 0).
-    # Apply this to every TSC difference column, not only loss rate.
-    try:
-        ref = float(reference_value)
-        cur = float(current_value)
-    except Exception:
-        return None
-    if ref > 1e-12:
-        return cur - ref
-    return 0.0
+    # Match the manual report's IF(reference > 0, current - reference, 0).
+    # The caller still suppresses all comparisons for a missing historical row.
+    ref = _to_optional_float(reference_value)
+    if _is_missing_number(ref) or ref <= 0:
+        return 0.0
+    cur = _to_optional_float(current_value)
+    return None if _is_missing_number(cur) else cur - ref
 
 
 def _tsc_loss_diff(month_loss, reference_loss):
@@ -643,7 +1138,16 @@ def _tsc_loss_impact_factor(factor):
     return 1.0 if abs(val) <= 1e-12 else val
 
 
-def _tsc_loss_impact(month_raw_cost, month_unit, month_util, q3_loss_raw, factor, diff_loss):
+def _tsc_loss_impact(
+    month_raw_cost,
+    month_unit,
+    month_util,
+    q3_loss_raw,
+    factor,
+    diff_loss,
+    month_loss=None,
+    category=None,
+):
     if diff_loss == 0:
         return 0.0
     if month_unit is not None and month_util not in (None, 0) and q3_loss_raw is not None:
@@ -726,6 +1230,7 @@ def _find_tsc_metrics_in_df(df, material_no, row_label):
                     out[k] = float(val)
                 except Exception:
                     out[k] = None
+            out['_reference_row_index'] = i
             return out
     return None
 
@@ -766,7 +1271,15 @@ def _find_tsc_reference_metrics_in_df(df, material_no, reference_label, quarter_
             metrics = _find_tsc_metrics_in_df(df, material_no, label)
             if metrics is not None:
                 return metrics
-    return _find_tsc_metrics_in_df(df, material_no, reference_label)
+    metrics = _find_tsc_metrics_in_df(df, material_no, reference_label)
+    if metrics is not None:
+        return metrics
+    if not prefer_quarter:
+        for label in _quarter_actual_labels(quarter_label):
+            metrics = _find_tsc_metrics_in_df(df, material_no, label)
+            if metrics is not None:
+                return metrics
+    return None
 
 
 def _find_tsc_reference_value(tsc_file, sheet_name, material_no, reference_label, quarter_label, prefer_quarter=True):
@@ -855,6 +1368,108 @@ def _find_tsc_reference_ratio_row_values(df, material_no, reference_label, quart
     return _find_tsc_row_values(df, material_no, reference_label, raw_cols, comp_col)
 
 
+def _find_tsc_matrix_reference_values(
+    df,
+    material_no,
+    reference_label,
+    quarter_label,
+    category,
+    raw_metadata,
+    legacy_raw_cols=None,
+    legacy_spec_map=None,
+    label_kind='ratio',
+):
+    """Read matrix values from either the new grouped or legacy raw-code table."""
+    if df is None:
+        return {}
+    context = _get_tsc_lookup_context(df)
+    if context is None:
+        return {}
+    labels = [reference_label]
+    quarter_labels = _quarter_ratio_labels(quarter_label) if label_kind == 'ratio' else _quarter_actual_labels(quarter_label)
+    labels = quarter_labels + labels
+    row_idx = None
+    key_cols = context['key_cols']
+    mat_col = key_cols.get('mat_col', 2)
+    label_col = key_cols.get('label_col', 4)
+    for label in labels:
+        for r in range(context['start_row'], len(df)):
+            mat = _normalize_mat(df.iat[r, mat_col]) if mat_col < df.shape[1] else ''
+            row_label = str(df.iat[r, label_col]).strip() if label_col < df.shape[1] else ''
+            if mat == _normalize_mat(material_no) and _match_tsc_row_label(row_label, label):
+                row_idx = r
+                break
+        if row_idx is not None:
+            break
+    if row_idx is None:
+        return {}
+
+    specs = TSC_USAGE_SPECS.get(category, [])
+    result = {}
+    header_limit = min(context['start_row'], 8)
+    for r in range(header_limit):
+        for c in range(df.shape[1]):
+            if _clean_colname(df.iat[r, c]) == SELF_PROCESSED_BUCKET:
+                val = df.iat[row_idx, c]
+                if not _is_missing_number(val):
+                    result[SELF_PROCESSED_BUCKET] = float(val)
+    # New format: find each visible spec header and associate it with the nearest
+    # fresh/frozen group start to its left.
+    group_starts = []
+    for r in range(header_limit):
+        for c in range(df.shape[1]):
+            val = _clean_colname(df.iat[r, c])
+            if val in {'鲜品', '冻品'}:
+                group_starts.append((c, val))
+    group_starts = sorted(set(group_starts))
+    if category == '其他':
+        for c, kind in group_starts:
+            val = df.iat[row_idx, c]
+            if not _is_missing_number(val):
+                result[kind] = float(val)
+        if result:
+            return result
+    else:
+        for c in range(df.shape[1]):
+            header_values = [str(df.iat[r, c]).strip() for r in range(header_limit) if not pd.isna(df.iat[r, c])]
+            spec = next((s for s in specs if any(_normalize_spec_text(v) == _normalize_spec_text(s) for v in header_values)), None)
+            if spec is None:
+                continue
+            kind = None
+            for start_col, candidate in group_starts:
+                if start_col <= c:
+                    kind = candidate
+                elif start_col > c:
+                    break
+            if kind is None:
+                continue
+            val = df.iat[row_idx, c]
+            if not _is_missing_number(val):
+                result[f'{kind}|{spec}'] = float(val)
+        if result:
+            return result
+
+    # Legacy format: raw material codes are converted through 原料规格 metadata.
+    legacy_raw_cols = legacy_raw_cols or []
+    legacy_spec_map = legacy_spec_map or {}
+    for c, code in legacy_raw_cols:
+        val = df.iat[row_idx, c]
+        if _is_missing_number(val):
+            continue
+        meta = raw_metadata.get(code, {})
+        desc = meta.get('description') or legacy_spec_map.get(code, '')
+        kind = _raw_usage_kind(meta, desc)
+        if not kind:
+            continue
+        if category == '其他' or kind == SELF_PROCESSED_BUCKET:
+            key = kind
+        else:
+            spec = _normalize_spec_bucket(category, meta.get('spec'), desc)
+            key = f'{kind}|{spec}'
+        result[key] = result.get(key, 0.0) + float(val)
+    return result
+
+
 def _load_compare_df(compare_file, sheet_name=None):
     df = pd.read_excel(compare_file, sheet_name=sheet_name or 0)
     df = _normalize_columns(df)
@@ -882,6 +1497,10 @@ def _drop_hidden_cols(df):
 
 def _month_label_from_filename(name):
     base = _filename_stem(name)
+    # Current-period labels may be monthly (2607) or quarterly (26Q3).
+    quarter = re.search(r'(?<!\d)(\d{2})Q([1-4])(?!\d)', base, re.IGNORECASE)
+    if quarter:
+        return f'Q{quarter.group(2)}'
     if '_' not in base:
         return DEFAULT_MONTH_LABEL
     suffix = base.split('_', 1)[1]
@@ -928,7 +1547,7 @@ def _resolve_tsc_quarter_label(tsc_file, preferred='Q3'):
 
     scores = {q: 0 for q in VALID_QUARTER_LABELS}
 
-    for sn in ['腿肉TSC', '胸肉TSC']:
+    for sn in ['腿肉TSC', '胸肉TSC', '特殊TSC']:
         try:
             df = pd.read_excel(_as_bytes_io(tsc_file), sheet_name=sn, header=None)
         except Exception:
@@ -971,6 +1590,9 @@ def _plant_name_from_rawlist(name):
 
 def _month_code_from_filename(name):
     base = _filename_stem(name)
+    quarter = re.search(r'(?<!\d)(\d{2})Q([1-4])(?!\d)', base, re.IGNORECASE)
+    if quarter:
+        return f'{quarter.group(1)}Q{quarter.group(2)}'
     m = MONTH_CODE_PATTERN.search(base)
     if m:
         return m.group(1)
@@ -1015,7 +1637,7 @@ def _coerce_factor_value(val):
     return num
 
 
-def _load_byproduct_factor_map(source=None):
+def _load_byproduct_factor_map(source=None, mode='auto', factory=None):
     if source is None:
         default_path = _default_byproduct_factor_path()
         if not default_path.exists():
@@ -1027,37 +1649,139 @@ def _load_byproduct_factor_map(source=None):
         return {}
 
     factors = {}
-    for df in sheets.values():
+    for sheet_name, df in sheets.items():
         if df.empty:
             continue
         header_row = None
         mat_col = None
         factor_col = None
+        spec_factor_col = None
+        bone_factor_col = None
+        factory_col = None
         for i in range(min(len(df), 20)):
             row = [_clean_colname(v) for v in df.iloc[i].tolist()]
             for c, name in enumerate(row):
                 if mat_col is None and ('物料号' in name or '物料编码' in name or '物料编号' in name):
                     mat_col = c
+                if spec_factor_col is None and '规格外' in name and '系数' in name:
+                    spec_factor_col = c
+                if bone_factor_col is None and ('淤血断骨' in name or '淤血' in name) and '系数' in name:
+                    bone_factor_col = c
                 if factor_col is None and '系数' in name:
                     factor_col = c
+                if factory_col is None and ('适用工厂' in name or name == '工厂'):
+                    factory_col = c
             if mat_col is not None and factor_col is not None:
                 header_row = i
                 break
         if header_row is None:
+            # The embedded “副产品计价原则” tab in system-cost workbooks is
+            # commonly headerless: material number in col A, coefficient in
+            # col C. Read that established layout without treating arbitrary
+            # numeric TSC sheets as coefficient tables.
+            if '副产品计价原则' in str(sheet_name):
+                for _, row in df.iterrows():
+                    mat = _normalize_mat(row.iloc[0] if len(row) else '')
+                    if not mat or not (mat.startswith('3900') or mat.startswith('3100')):
+                        continue
+                    spec = _coerce_factor_value(row.iloc[2] if len(row) > 2 else None)
+                    bone = _coerce_factor_value(row.iloc[6] if len(row) > 6 else None)
+                    if mode == 'fixed':
+                        bone = spec
+                    elif mode == 'dual' and spec is None and bone is None:
+                        continue
+                    if mode == 'auto' and spec is None and bone is None:
+                        # Legacy four-column tables store one coefficient in C.
+                        for c in (2, 1, 3):
+                            if c < len(row):
+                                spec = _coerce_factor_value(row.iloc[c])
+                                if spec is not None:
+                                    break
+                    if mode == 'dual' and spec is None:
+                        continue
+                    if mode == 'fixed' and spec is None:
+                        continue
+                    if spec is not None or bone is not None:
+                        factors[mat] = _factor_pair({'规格外': spec, '淤血断骨': bone})
             continue
         for _, row in df.iloc[header_row + 1:].iterrows():
             mat = _normalize_mat(row.iloc[mat_col] if mat_col < len(row) else '')
             if not mat:
                 continue
-            factor = _coerce_factor_value(row.iloc[factor_col] if factor_col < len(row) else None)
-            if factor is None:
+            if factory is not None and factory_col is not None and factory_col < len(row):
+                row_factory = str(row.iloc[factory_col]).strip()
+                if row_factory and row_factory not in {'所有工厂', '全部工厂', '通用', '不限', '*'} and factory not in row_factory:
+                    continue
+            factor = _coerce_factor_value(row.iloc[factor_col] if factor_col is not None and factor_col < len(row) else None)
+            spec = _coerce_factor_value(row.iloc[spec_factor_col] if spec_factor_col is not None and spec_factor_col < len(row) else None)
+            bone = _coerce_factor_value(row.iloc[bone_factor_col] if bone_factor_col is not None and bone_factor_col < len(row) else None)
+            if mode == 'dual':
+                if spec is None or bone is None:
+                    continue
+                factors[mat] = _factor_pair({'规格外': spec, '淤血断骨': bone})
                 continue
-            factors[mat] = factor
+            if mode == 'fixed':
+                if factor is None:
+                    continue
+                factors[mat] = _factor_pair({'规格外': factor, '淤血断骨': factor})
+                continue
+            if spec is None and bone is None and factor is None:
+                continue
+            factors[mat] = _factor_pair(
+                {'规格外': spec if spec is not None else factor,
+                 '淤血断骨': bone if bone is not None else factor}
+            )
     return factors
 
 
-def _current_byproduct_factor_map():
-    return _load_byproduct_factor_map(globals().get('file_byproduct_factor'))
+def _current_byproduct_factor_map(factory=None):
+    fixed = _load_byproduct_factor_map(
+        globals().get('file_byproduct_fixed') or _default_byproduct_factor_path(),
+        mode='fixed',
+        factory=factory,
+    )
+    dual_source = globals().get('file_byproduct_dual')
+    dual = _load_byproduct_factor_map(dual_source, mode='dual', factory=factory) if dual_source is not None else {}
+    fixed.update(dual)
+    return fixed
+
+
+def _merged_byproduct_factor_map(reference_source=None, fixed_source=None, dual_source=None, factory=None):
+    """Merge embedded/reference and separately uploaded factor tables.
+
+    A separately uploaded table is the explicit user override. The reference
+    workbook fills materials omitted from that table. Conflicts are returned
+    for display instead of being silently hidden.
+    """
+    reference = _load_byproduct_factor_map(reference_source, factory=factory) if reference_source is not None else {}
+    fixed = _load_byproduct_factor_map(
+        fixed_source or _default_byproduct_factor_path(),
+        mode='fixed',
+        factory=factory,
+    )
+    dual = _load_byproduct_factor_map(dual_source, mode='dual', factory=factory) if dual_source is not None else {}
+    uploaded = dict(fixed)
+    uploaded.update(dual)
+    if fixed_source is None:
+        # Installed defaults fill gaps; only an actual upload overrides
+        # the reference's approved dual coefficients.
+        uploaded = {mat: value for mat, value in uploaded.items()
+                    if mat not in reference or mat in dual}
+    conflicts = []
+    for mat in sorted(set(reference) & set(uploaded)):
+        ref_pair = _factor_pair(reference[mat])
+        up_pair = _factor_pair(uploaded[mat])
+        if any(abs(float(ref_pair[k]) - float(up_pair[k])) > 1e-12 for k in ('规格外', '淤血断骨')):
+            conflicts.append({
+                '物料号': mat,
+                '系统成本系数': ref_pair,
+                '上传系数': up_pair,
+                '采用系数': up_pair,
+                '来源': '双系数表' if mat in dual else '单一固定系数表',
+            })
+    merged = dict(reference)
+    merged.update(uploaded)
+    return merged, conflicts
 
 
 def _load_market_price_map(source=None):
@@ -1081,6 +1805,7 @@ def _load_market_price_map(source=None):
         '基期行情价': ['基期行情价', '基期价格', '季度行情价'],
         '当前行情价': ['当前行情价', '当前价格', '本月行情价'],
     }
+    scope_aliases = {'适用范围', '价格类型'}
     for idx, row in enumerate(rows[:20]):
         cleaned = [_clean_colname(v) for v in row]
         candidate = {}
@@ -1093,6 +1818,10 @@ def _load_market_price_map(source=None):
         if all(k in candidate for k in required):
             header_row = idx
             header_map = candidate
+            header_map['适用范围'] = next(
+                (col_idx for col_idx, cell in enumerate(cleaned) if cell in scope_aliases),
+                None,
+            )
             break
     if header_row is None:
         return {}
@@ -1103,32 +1832,65 @@ def _load_market_price_map(source=None):
         category = str(row[header_map['分类']] or '').strip()
         if not plant or not category:
             continue
+        scope_col = header_map.get('适用范围')
+        scope_value = row[scope_col] if scope_col is not None and scope_col < len(row) else None
+        scope = '特殊' if str(scope_value or '').strip() == '特殊' else '普通'
         base_price = _to_optional_float(row[header_map['基期行情价']])
         current_price = _to_optional_float(row[header_map['当前行情价']])
-        out[(plant, category)] = {
+        record = {
             '基期行情价': base_price,
             '当前行情价': current_price,
         }
+        out[(plant, category, scope)] = record
+        if scope == '普通':
+            out[(plant, category)] = record
     return out
 
 
-def _market_price_pair(market_price_map, plant, category):
+def _market_price_pair(market_price_map, plant, category, scope='普通'):
     if not market_price_map:
         return None, None
     plant_key = str(plant or '').strip()
     category_key = str(category or '').strip()
-    rec = market_price_map.get((plant_key, category_key))
+    scope_key = '特殊' if str(scope or '').strip() == '特殊' else '普通'
+    rec = market_price_map.get((plant_key, category_key, scope_key))
     if rec is None:
+        rec = market_price_map.get((plant_key.upper(), category_key, scope_key))
+    # Keep direct callers using the historical two-part map compatible for normal prices only.
+    if rec is None and scope_key == '普通':
+        rec = market_price_map.get((plant_key, category_key))
+    if rec is None and scope_key == '普通':
         rec = market_price_map.get((plant_key.upper(), category_key))
     if rec is None:
         return None, None
     return rec.get('基期行情价'), rec.get('当前行情价')
 
 
-def _build_market_comparison_sheet(tsc_export_df, plant, category, month_label, market_price_map, quarter_label=DEFAULT_QUARTER_LABEL):
+def _build_market_comparison_sheet(
+    tsc_export_df,
+    plant,
+    category,
+    month_label,
+    market_price_map,
+    quarter_label=DEFAULT_QUARTER_LABEL,
+    market_category_by_material=None,
+    calculation_category=None,
+    factor_by_material=None,
+    market_scope='普通',
+):
     if tsc_export_df is None or tsc_export_df.empty:
         return None
-    base_price, current_price = _market_price_pair(market_price_map, plant, category)
+    market_category_by_material = {
+        _normalize_mat(k): str(v or '').strip()
+        for k, v in (market_category_by_material or {}).items()
+        if _normalize_mat(k)
+    }
+    factor_by_material = {
+        _normalize_mat(k): v
+        for k, v in (factor_by_material or {}).items()
+        if _normalize_mat(k)
+    }
+    cost_category = str(calculation_category or category).strip()
     df = tsc_export_df.copy()
     if '基期行情价' not in df.columns:
         df['基期行情价'] = None
@@ -1193,11 +1955,14 @@ def _build_market_comparison_sheet(tsc_export_df, plant, category, month_label, 
                 values[col] = df.at[row_idx, col]
         return _has_tsc_reference_metrics(values)
 
-    def _set_zero_reference(row_idx):
-        for col in ['综合单价'] + cost_cols:
-            if col in df.columns:
-                df.at[row_idx, col] = 0.0
-        return 0.0, 0.0
+    def _clear_market_calculation_rows(row_indexes):
+        calculation_cols = ['综合单价'] + cost_cols
+        for row_idx in row_indexes:
+            if row_idx is None:
+                continue
+            for col in calculation_cols:
+                if col in df.columns:
+                    df.at[row_idx, col] = None
 
     for mat, group in data.groupby(data['修行后原料'].apply(_normalize_mat), sort=False):
         if not mat:
@@ -1230,11 +1995,26 @@ def _build_market_comparison_sheet(tsc_export_df, plant, category, month_label, 
         labor = _to_optional_float(df.at[cur_idx, '半成品修形人工成本']) if '半成品修形人工成本' in df.columns else None
         in_qty = _to_optional_float(df.at[cur_idx, '半成品入库量']) if '半成品入库量' in df.columns else None
         mat_desc = df.at[cur_idx, '使用半成品规格'] if '使用半成品规格' in df.columns else ''
-        material_factor = factor_map.get(mat)
-        factor = _scrap_factor_for_category(category, mat_desc, mat, True, None, material_factor)
+        market_category = market_category_by_material.get(mat, category)
+        base_price, current_price = _market_price_pair(
+            market_price_map,
+            plant,
+            market_category,
+            market_scope,
+        )
+        material_factor = _factor_scalar(factor_by_material.get(mat, factor_map.get(mat)), default=None)
+        factor = _scrap_factor_for_category(cost_category, mat_desc, mat, True, None, material_factor)
 
         df.at[cur_idx, '基期行情价'] = base_price
         df.at[cur_idx, '当前行情价'] = current_price
+        if str(market_scope or '').strip() == '特殊' and (base_price is None or current_price is None):
+            if ref_idx is not None:
+                if '行类型' in df.columns:
+                    df.at[ref_idx, '行类型'] = f'25年{quarter_label}实际单价'
+                df.at[ref_idx, '基期行情价'] = base_price
+                df.at[ref_idx, '当前行情价'] = current_price
+            _clear_market_calculation_rows(group_idx)
+            continue
         current_raw, current_total = _set_costs(cur_idx, current_price, util, loss, labor, factor)
 
         ref_raw = ref_total = None
@@ -1249,12 +2029,15 @@ def _build_market_comparison_sheet(tsc_export_df, plant, category, month_label, 
                 ref_unit = base_price
                 ref_raw, ref_total = _set_costs(ref_idx, base_price, util, loss, labor, factor, update_composite=False)
             else:
-                ref_raw, ref_total = _set_zero_reference(ref_idx)
+                _clear_market_calculation_rows([ref_idx] + diff_rows + unit_impact_rows + total_impact_rows)
+                if '影响口径' in df.columns:
+                    df.at[ref_idx, '影响口径'] = '新增无基期'
+                continue
 
         has_reference = ref_has_values and current_raw is not None and ref_raw is not None and ref_raw > 1e-12
-        raw_diff = (current_raw - ref_raw) if (has_reference and current_raw is not None) else 0.0
-        total_diff = (current_total - ref_total) if (has_reference and current_total is not None and ref_total is not None) else 0.0
-        price_diff = (current_price - ref_unit) if (has_reference and current_price is not None and ref_unit is not None) else 0.0
+        raw_diff = (current_raw - ref_raw) if (has_reference and current_raw is not None) else None
+        total_diff = (current_total - ref_total) if (has_reference and current_total is not None and ref_total is not None) else None
+        price_diff = (current_price - ref_unit) if (has_reference and current_price is not None and ref_unit is not None) else None
 
         for idx in diff_rows:
             if '综合单价' in df.columns:
@@ -1537,6 +2320,7 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
 
     rawlist = _load_rawlist(rawlist_file)
     raw_map = dict(zip(rawlist['原料号'], rawlist['部位']))
+    raw_special_map = dict(zip(rawlist['原料号'], rawlist['特殊分类']))
     raw_set = set(raw_map.keys())
 
     df['物料号'] = df['物料号'].apply(_normalize_mat)
@@ -1544,6 +2328,11 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     df['原料号'] = df['原料号'].apply(_normalize_mat)
     df['原料描述'] = df['原料描述'].fillna('').astype(str).str.strip()
     df['物料描述'] = df['物料描述'].fillna('').astype(str).str.strip()
+
+    # Support synthetic consolidation keys maintained in 原料清单.  Repeated
+    # rows such as 全翅分割 + each exact 半成品描述 are mapped before any
+    # aggregation, so detail, TSC and labor all share the same group total.
+    df = _apply_rawlist_group_rules(df, rawlist)
 
     df['入库数量'] = _to_num(df['入库数量'])
     df['入库金额'] = _to_num(df['入库金额'])
@@ -1556,7 +2345,23 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     reference_ratio_label = '规格占比'
     fallback_price_label = f'{quarter_label}实际单价'
     fallback_ratio_label = f'{quarter_label}规格占比'
-    byproduct_factor_map = _current_byproduct_factor_map()
+    plant_name = _plant_name_from_rawlist(rawlist_file.name)
+    byproduct_factor_map, factor_conflicts = _merged_byproduct_factor_map(
+        q3_file,
+        globals().get('file_byproduct_fixed'),
+        globals().get('file_byproduct_dual'),
+        plant_name,
+    )
+    # 新增排除规则：物料所有非空非人工费用的原料行，若原料描述都包含"碎肉"，则从所有输出中排除
+    _scrap_desc_rows = (
+        df[df["原料号"].notna()
+           & (df["原料号"].astype(str).str.strip() != "")
+           & (df["原料号"].astype(str).str.strip() != "人工费用")]
+    )
+    excluded_all_scrap_desc_mats = set()
+    for mat, grp in _scrap_desc_rows.groupby("物料号"):
+        if len(grp) > 0 and grp["原料描述"].apply(lambda x: "碎肉" in str(x)).all():
+            excluded_all_scrap_desc_mats.add(mat)
 
     # 入库数量从物料号主行提取（原料号为空）
     header_in_qty = (
@@ -1570,7 +2375,6 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     finished_df = pd.DataFrame(
         columns=['物料号', '物料描述', '入库数量', '原料号', '原料描述', '实际数量', '实际金额', '配方数量']
     )
-    plant_name = _plant_name_from_rawlist(rawlist_file.name)
     mappings = _load_mapping(map_file, sheet_name=plant_name)
     # supplement missing mapping pairs from uploaded system-cost file
     extra_pairs = _load_finished_pairs_from_system(q3_file)
@@ -1755,12 +2559,11 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
         finished_df['系列'] = finished_df['原料号'].apply(lambda x: semi_category.get(_normalize_mat(x), ''))
 
         def _part_from_raw(raw):
-            p = raw_map.get(_normalize_mat(raw), '')
-            if p == '胸类':
-                return '胸肉'
-            if p == '腿类':
-                return '腿肉'
-            return ''
+            mat = _normalize_mat(raw)
+            return _calculation_category_from_rawlist(
+                raw_map.get(mat, ''),
+                raw_special_map.get(mat, ''),
+            )
 
         finished_df['部位'] = finished_df['原料号'].apply(_part_from_raw)
         if month_code and str(month_code).strip() != '':
@@ -1797,7 +2600,7 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             finished_df['原料号'].astype(str).str.startswith('3900')
             & finished_df['物料号'].astype(str).str.match(r'^[A-Za-z]')
         ].copy()
-        part_order_map = {'胸肉': 0, '腿肉': 1}
+        part_order_map = {'胸肉': 0, '腿肉': 1, '特殊': 2, '其他': 3}
         finished_df['_part_order'] = finished_df['部位'].apply(
             lambda x: part_order_map.get(str(x).strip(), 2) if pd.notna(x) else 2
         )
@@ -1810,14 +2613,22 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
         ]
         finished_df = finished_df[[c for c in ordered if c in finished_df.columns]]
 
+        # 排除所有原料描述都含"碎肉"的物料
+        if not finished_df.empty and excluded_all_scrap_desc_mats:
+            finished_df = finished_df[~finished_df["物料号"].astype(str).isin(excluded_all_scrap_desc_mats)].copy()
+
+
     # Keep all materials/rows; do not filter by raw list
     df = df.copy()
 
     # Build material -> category mapping from raw list (by part)
     mapping = {}
+    market_category_mapping = {}
     for mat in df['物料号'].unique():
         part = raw_map.get(mat, '')
-        mapping[mat] = _category_from_part(part)
+        source_category = _category_from_part(part)
+        market_category_mapping[mat] = source_category
+        mapping[mat] = _calculation_category_from_rawlist(part, raw_special_map.get(mat, ''))
 
     df = df[df['物料号'].isin(mapping.keys())].copy()
 
@@ -1838,8 +2649,15 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
                 '存在负值实际数量': False,
                 '其他负值数量': 0.0,
                 '其他负值系数分子': 0.0,
+                '规格外数量': 0.0,
+                '淤血断骨数量': 0.0,
+                '规格外系数分子': 0.0,
+                '淤血断骨系数分子': 0.0,
+                '无法识别系数原料': [],
                 '其他系数': 0.0,
-                '计价系数': None
+                '计价系数': None,
+                '副产品明细': [],
+                '副产品计价明细': [],
             }
         if row['物料描述']:
             agg[mat]['物料描述'] = row['物料描述']
@@ -1861,7 +2679,46 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             agg[mat]['存在负值实际数量'] = True
             neg_qty = abs(float(row['实际数量']))
             agg[mat]['其他负值数量'] += neg_qty
-            agg[mat]['其他负值系数分子'] += neg_qty * _scrap_factor_for_other_desc(raw_desc, raw)
+            agg[mat]['副产品明细'].append((neg_qty, raw, raw_desc))
+            subtype = _byproduct_type_from_desc(raw_desc, raw, agg[mat].get('物料描述', ''))
+            raw_factor = byproduct_factor_map.get(raw)
+            desc_factor = _factor_for_type(raw_factor, subtype, default=None) if subtype else None
+            if desc_factor is None and raw_factor is not None and not subtype:
+                pair = _factor_pair(raw_factor)
+                if pair['规格外'] == pair['淤血断骨']:
+                    desc_factor = pair['规格外']
+            # Coefficient tables are maintained primarily by semi-finished
+            # material number. When a negative byproduct line uses a raw
+            # material number, inherit the parent material's pair first.
+            if desc_factor is None and subtype:
+                parent_factor = byproduct_factor_map.get(mat)
+                desc_factor = _factor_for_type(parent_factor, subtype, default=None)
+            # Full-wing self-splitting has no specification-excess output;
+            # its blood/bone byproduct uses the confirmed 0.50 rule.
+            if desc_factor is None and subtype and ('全翅自分切' in str(raw_desc) or '全翅分割' in str(mat)):
+                desc_factor = 0.0 if subtype == '规格外' else 0.5
+            if desc_factor is None:
+                desc_factor = _scrap_factor_for_other_desc(raw_desc, raw, default=None)
+            if desc_factor is None and not subtype:
+                pair = _factor_pair(byproduct_factor_map.get(mat))
+                if pair['规格外'] == pair['淤血断骨']:
+                    desc_factor = pair['规格外']
+            if desc_factor is None:
+                agg[mat]['无法识别系数原料'].append((raw, raw_desc))
+                if _uses_byproduct_profile_bridge(mapping[mat]):
+                    factor_conflicts.append({'类型': '副产品计价缺失', '半成品物料号': mat,
+                                            '原料号': raw, '原料描述': raw_desc,
+                                            '原因': '分类或计价系数缺失，成本及影响留空'})
+                else:
+                    desc_factor = 1.0
+            agg[mat]['副产品计价明细'].append((neg_qty, desc_factor, subtype, raw))
+            agg[mat]['其他负值系数分子'] += neg_qty * (desc_factor or 0.0)
+            if subtype == '规格外':
+                agg[mat]['规格外数量'] += neg_qty
+                agg[mat]['规格外系数分子'] += neg_qty * (desc_factor or 0.0)
+            elif subtype == '淤血断骨':
+                agg[mat]['淤血断骨数量'] += neg_qty
+                agg[mat]['淤血断骨系数分子'] += neg_qty * (desc_factor or 0.0)
             continue
 
         agg[mat]['调整后实际量'] += row['实际数量']
@@ -1886,18 +2743,34 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     for mat, v in agg.items():
         table_factor = byproduct_factor_map.get(_normalize_mat(mat))
         if table_factor is not None:
-            v['计价系数'] = table_factor
-        if v.get('分类') != '其他':
+            v['计价系数'] = _factor_scalar(table_factor)
+            pair = _factor_pair(table_factor)
+            v['规格外系数'] = pair.get('规格外')
+            v['淤血断骨系数'] = pair.get('淤血断骨')
+        # Leg/chest use their fixed category rules.  Other, special and any
+        # user-defined category use the per-material/by-product coefficient.
+        if v.get('分类') in {'腿肉', '胸肉'}:
             continue
         neg_qty = float(v.get('其他负值数量', 0.0) or 0.0)
         factor_num = float(v.get('其他负值系数分子', 0.0) or 0.0)
         if neg_qty > 0:
+            if (not _uses_byproduct_profile_bridge(v['分类'])
+                    and table_factor is None and v.get('无法识别系数原料')):
+                for raw, desc in v['无法识别系数原料']:
+                    factor_conflicts.append({
+                        '类型': '静默使用1.0',
+                        '半成品物料号': _normalize_mat(mat),
+                        '半成品描述': v.get('物料描述', ''),
+                        '原料号': _normalize_mat(raw),
+                        '原料描述': desc or '',
+                        '采用系数': 1.0,
+                    })
             v['其他系数'] = factor_num / neg_qty
         else:
             v['其他系数'] = 0.0
         # 业务口径：副产品计价系数以“副产品计价原则系数表”为准。
-        if table_factor is not None:
-            v['其他系数'] = table_factor
+        if table_factor is not None and not _uses_byproduct_profile_bridge(v['分类']):
+            v['其他系数'] = _factor_scalar(table_factor)
 
     # 每个半成品的 BOM（完全对齐参考口径）：
     # 1) BOM描述：等价 XLOOKUP(物料号, XX腿肉/胸肉!S:S, XX腿肉/胸肉!R:R) 的首匹配
@@ -1965,6 +2838,8 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
         mat for mat, v in agg.items()
         if _is_scrap_semi_material(v.get('物料描述', ''))
     }
+    # 新增排除规则：物料所有非空含人工的原料描述都含“碎肉”的也不带入
+    excluded_scrap_tsc_mats |= excluded_all_scrap_desc_mats
 
     records = []
     for mat, v in agg.items():
@@ -1989,13 +2864,21 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             v.get('其他系数'),
             v.get('计价系数'),
         )
-        raw_cost = None
-        if unit is not None and util not in (None, 0):
-            raw_cost = (unit - (1 - util - loss) * unit * factor) / util
+        raw_cost = _current_tsc_raw_cost(v, unit, util, loss, factor)
+        v['本月原料成本'] = raw_cost
         labor = (v['人工费用实际额'] / in_qty) if in_qty != 0 else None
         total = (raw_cost + labor) if (raw_cost is not None and labor is not None) else None
 
+        evidence = {}
+        if _uses_byproduct_profile_bridge(v['分类']):
+            input_qty = v.get('调整后实际量', 0.0)
+            for kind in ('规格外', '淤血断骨'):
+                quantity = v.get(f'{kind}数量', 0.0)
+                evidence[f'{kind}占比'] = quantity / input_qty if input_qty else None
+                evidence[f'{kind}系数'] = v.get(f'{kind}系数')
+
         records.append({
+            **evidence,
             '物料号': v['物料号'],
             '分类': v['分类'],
             '物料描述': v['物料描述'],
@@ -2017,16 +2900,21 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
         })
 
     result = pd.DataFrame(records)
-    # Qx/TSC reference sheets are read once and reused; this preserves the
-    # calculation logic while avoiding repeated Excel IO per material.
-    raw_cols_legs, comp_col_legs, df_q3_legs, spec_map_legs = _get_tsc_raw_columns(q3_file, '腿肉TSC')
-    raw_cols_breast, comp_col_breast, df_q3_breast, spec_map_breast = _get_tsc_raw_columns(q3_file, '胸肉TSC')
-    raw_cols_other, comp_col_other, df_q3_other, spec_map_other = _get_tsc_raw_columns(q3_file, '其他TSC')
-    q3_tsc_df_by_sheet = {
-        '腿肉TSC': df_q3_legs,
-        '胸肉TSC': df_q3_breast,
-        '其他TSC': df_q3_other,
-    }
+    # Qx/TSC reference sheets are read once and reused, including custom
+    # categories supplied through 原料清单. Missing custom sheets are allowed.
+    category_order = ['腿肉', '胸肉', '其他', '特殊']
+    all_categories = category_order + sorted(set(mapping.values()) - set(category_order))
+    reference_layouts = {}
+    q3_tsc_df_by_sheet = {}
+    for category in all_categories:
+        sheet = _tsc_sheet_name_for_category(category)
+        layout = _get_tsc_raw_columns(q3_file, sheet)
+        reference_layouts[category] = layout
+        q3_tsc_df_by_sheet[sheet] = layout[2]
+    raw_cols_legs, comp_col_legs, df_q3_legs, spec_map_legs = reference_layouts.get('腿肉', ([], None, None, {}))
+    raw_cols_breast, comp_col_breast, df_q3_breast, spec_map_breast = reference_layouts.get('胸肉', ([], None, None, {}))
+    raw_cols_other, comp_col_other, df_q3_other, spec_map_other = reference_layouts.get('其他', ([], None, None, {}))
+    raw_cols_special, comp_col_special, df_q3_special, spec_map_special = reference_layouts.get('特殊', ([], None, None, {}))
     # Add reference actual price / current ratio / reference ratio rows
     extra_rows = []
     for mat, v in agg.items():
@@ -2050,6 +2938,10 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             prefer_quarter=False,
         )
         has_reference_metrics = _has_tsc_reference_metrics(q3_metrics)
+        if not has_reference_metrics:
+            # Ratios carried on an otherwise empty/new-material row are not a
+            # historical actual basis; keep the entire reference block blank.
+            q3_ratio = None
         factor = _scrap_factor_for_category(
             v['分类'],
             v.get('物料描述', ''),
@@ -2058,14 +2950,20 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             v.get('其他系数'),
             v.get('计价系数'),
         )
-        if _is_missing_number(q3_ratio):
-            q3_ratio = 0.0
         q3_metrics = q3_metrics or {}
-        for metric_key in TSC_REFERENCE_METRIC_KEYS:
-            if _is_missing_number(q3_metrics.get(metric_key)):
-                q3_metrics[metric_key] = 0.0
-        if has_reference_metrics:
-            q3_metrics = _recalculate_tsc_reference_metrics(q3_metrics, factor)
+        if not has_reference_metrics:
+            q3_metrics = {}
+        reference_profile = None
+        current_profile = []
+        if _uses_byproduct_profile_bridge(v['分类']):
+            current_profile = _priced_byproduct_profile(v)
+            reference_row = q3_metrics.get('_reference_row_index')
+            if q3_df is not None and reference_row is not None:
+                reference_profile = _reference_byproduct_profile(
+                    q3_df, reference_row, factor)
+        # Historical metrics are the uploaded actual values for every category.
+        # Current valuation factors and historical profiles must not replace
+        # those values or fill missing historical costs by calculation.
         in_qty = v.get('入库数量', 0.0)
         in_qty_k = _to_instock_k_no_dec(in_qty)
 
@@ -2100,7 +2998,7 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
                 '分类': v['分类'],
                 '物料描述': v['物料描述'],
                 '行类型': reference_price_label,
-                '影响口径': '',
+                '影响口径': '' if has_reference_metrics else '新增无基期',
                 '行序': row_order[reference_price_label],
                 '半成品入库量': in_qty_k,
                 'BOM': bom_info.get(mat, {}).get('BOM', ''),
@@ -2126,9 +3024,7 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             month_util = (in_qty / adj_qty) if adj_qty else None
             month_scrap = (abs(scrap_qty) / adj_qty) if adj_qty else None
             month_loss = (1 - month_util - month_scrap) if adj_qty else None
-            month_raw_cost = None
-            if month_unit is not None and month_util not in (None, 0):
-                month_raw_cost = (month_unit - (1 - month_util - month_loss) * month_unit * factor) / month_util
+            month_raw_cost = v.get('本月原料成本')
             month_labor = (v['人工费用实际额'] / in_qty) if in_qty else None
             month_total = (month_raw_cost + month_labor) if (month_raw_cost is not None and month_labor is not None) else None
 
@@ -2142,14 +3038,14 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
                 diff_total = _tsc_reference_diff(month_total, q3_metrics.get('半成品总成本'))
                 diff_ratio = (nov_ratio - q3_ratio) if (nov_ratio is not None and q3_ratio is not None) else None
             else:
-                diff_unit = 0.0
-                diff_util = 0.0
-                diff_loss = 0.0
-                display_diff_loss = 0.0
-                diff_raw_cost = 0.0
-                diff_labor = 0.0
-                diff_total = 0.0
-                diff_ratio = 0.0
+                diff_unit = None
+                diff_util = None
+                diff_loss = None
+                display_diff_loss = None
+                diff_raw_cost = None
+                diff_labor = None
+                diff_total = None
+                diff_ratio = None
 
             def _raw_cost_by(unit_price, util_rate, loss_rate, k):
                 return _tsc_raw_cost_by(unit_price, util_rate, loss_rate, k)
@@ -2177,22 +3073,17 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             })
 
             # 参考表“对半成品成本的影响-单位成本”分解口径
-            # 1) 单价影响：S(月) - RawCost(Q3单价, 月利用率, 月损耗率)
+            # 1) 单价影响：RawCost(月单价, 参考利用率, 参考损耗率) - 参考原料成本。
+            # This is the price-first bridge used by the reference workbook.
             if has_reference_metrics:
-                unit_impact_price = None
-                if diff_unit not in (None, 0):
-                    rc = _raw_cost_by(
-                        q3_metrics.get('修形前原料综合耗用单价'),
-                        month_util,
-                        month_loss,
-                        factor,
-                    )
-                    if month_raw_cost is not None and rc is not None:
-                        unit_impact_price = month_raw_cost - rc
-                    else:
-                        unit_impact_price = 0
-                elif diff_unit == 0:
-                    unit_impact_price = 0.0
+                unit_impact_price = _tsc_price_impact(
+                    month_unit,
+                    q3_metrics.get('修形利用率'),
+                    q3_metrics.get('损耗率'),
+                    q3_metrics.get('半成品原料成本'),
+                    factor,
+                    diff_unit,
+                )
 
                 # 2) 损耗率影响：按参考表公式口径，只有参考损耗率大于 0 时才分解损耗影响。
                 unit_impact_loss = _tsc_loss_impact(
@@ -2200,8 +3091,14 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
                     month_unit,
                     month_util,
                     q3_metrics.get('损耗率'),
-                    _tsc_loss_impact_factor(factor),
+                    (
+                        factor
+                        if str(v.get('分类') or '').strip() not in {'腿肉', '胸肉'}
+                        else _tsc_loss_impact_factor(factor)
+                    ),
                     diff_loss,
+                    month_loss=month_loss,
+                    category=v.get('分类'),
                 )
 
                 # 3) 利用率影响：半成品原料成本差异 - 单价影响 - 损耗率影响
@@ -2213,12 +3110,26 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
                         unit_impact_util = 0
                 elif diff_util == 0:
                     unit_impact_util = 0.0
+                if _should_use_byproduct_profile_bridge(v['分类'], reference_profile):
+                    unit_impact_price, unit_impact_util, unit_impact_loss, bridge_error = _byproduct_bridge(
+                        month_unit, month_util, q3_metrics.get('修形利用率'),
+                        q3_metrics.get('损耗率'), month_raw_cost,
+                        q3_metrics.get('半成品原料成本'), current_profile, reference_profile,
+                        factor,
+                    )
+                    if bridge_error:
+                        factor_conflicts.append({
+                            '类型': '副产品分解不可用', '半成品物料号': mat,
+                            '半成品描述': v.get('物料描述', ''), '原因': bridge_error,
+                        })
             else:
-                unit_impact_price = 0.0
-                unit_impact_loss = 0.0
-                unit_impact_util = 0.0
+                unit_impact_price = None
+                unit_impact_loss = None
+                unit_impact_util = None
 
             unit_impact_raw_total = None
+            if has_reference_metrics and v['分类'] not in {'腿肉', '胸肉'}:
+                unit_impact_raw_total = diff_raw_cost
             if (
                 unit_impact_price is not None
                 and unit_impact_util is not None
@@ -2226,7 +3137,7 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             ):
                 unit_impact_raw_total = unit_impact_price + unit_impact_util + unit_impact_loss
 
-            unit_impact_labor = diff_labor if has_reference_metrics else 0.0
+            unit_impact_labor = diff_labor if has_reference_metrics else None
             unit_impact_total = None
             if unit_impact_raw_total is not None and unit_impact_labor is not None:
                 unit_impact_total = unit_impact_raw_total + unit_impact_labor
@@ -2291,6 +3202,16 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     other = result[
         (result['分类'] == '其他') & (result['物料号'].astype(str).str.startswith('390'))
     ].sort_values(['物料号', '行序'])
+    special = result[
+        (result['分类'] == '特殊') & (result['物料号'].astype(str).str.startswith('390'))
+    ].sort_values(['物料号', '行序'])
+    custom_categories = [c for c in all_categories if c not in BUILTIN_TSC_CATEGORIES]
+    custom_parts = {
+        category: result[
+            result['分类'] == category
+        ].sort_values(['物料号', '行序'])
+        for category in custom_categories
+    }
 
     def _drop_excluded_tsc_mats(df_part):
         if not excluded_scrap_tsc_mats or df_part.empty:
@@ -2300,8 +3221,13 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     legs_for_tsc = _drop_excluded_tsc_mats(legs)
     breast_for_tsc = _drop_excluded_tsc_mats(breast)
     other_for_tsc = _drop_excluded_tsc_mats(other)
+    special_for_tsc = _drop_excluded_tsc_mats(special)
+    custom_parts_for_tsc = {
+        category: _drop_excluded_tsc_mats(part)
+        for category, part in custom_parts.items()
+    }
 
-    # Build raw usage matrix (like TSC F:O)
+    # Build the fresh/frozen × specification usage matrix.
     df_calc = df.copy()
     df_calc = df_calc[df_calc['原料号'] != '']
     df_calc['正向数量'] = df_calc['实际数量'].where(df_calc['实际数量'] > 0, 0)
@@ -2313,7 +3239,6 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
         .rename(columns={'原料号': '原料号_raw'})
     )
 
-    aux_map = {k: v['调整后实际量'] for k, v in agg.items()}
     desc_map = {k: v['物料描述'] for k, v in agg.items()}
     raw_desc_map = {}
     raw_desc_src = df_calc.copy()
@@ -2329,86 +3254,150 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
             .to_dict()
         )
 
-    def _build_fallback_raw_columns(materials):
-        mat_set = {_normalize_mat(m) for m in materials if _normalize_mat(m)}
-        if not mat_set:
-            return [], {}
-        codes = []
-        seen = set()
-        src = grp[grp['物料号'].isin(mat_set)].sort_values(['原料号_raw']).reset_index(drop=True)
-        for _, r in src.iterrows():
-            code = _normalize_mat(r['原料号_raw'])
-            if not code or code == '人工费用' or code in seen:
-                continue
-            seen.add(code)
-            codes.append(code)
-        return list(enumerate(codes)), {code: raw_desc_map.get(code, '') for code in codes}
+    raw_metadata = _load_raw_spec_metadata(q3_file)
 
-    def build_matrix_rows(materials, raw_cols, comp_col, df_q3, category_label):
+    def build_matrix_rows(materials, legacy_raw_cols, legacy_comp_col, df_q3, legacy_spec_map, category_label):
         rows = []
         base_cols = ['物料号', '物料描述', '行类型', '分类']
-        raw_codes = [code for _, code in raw_cols]
+        layout_category = _tsc_layout_category(category_label)
+        matrix_cols = _tsc_matrix_columns(layout_category)
         for mat in materials:
-            aux = aux_map.get(mat, 0)
+            mat = _normalize_mat(mat)
             mat_desc = desc_map.get(mat, '')
             mat_rows = grp[grp['物料号'] == mat]
-            raw_unit = {}
-            raw_ratio = {}
-            for _, r in mat_rows.iterrows():
-                code = _normalize_mat(r['原料号_raw'])
-                qty = r['正向数量']
-                amt = r['正向金额']
-                raw_unit[code] = (amt / qty) if qty != 0 else None
-                raw_ratio[code] = (qty / aux) if aux != 0 else None
+            qty_by_key, amt_by_key = _aggregate_tsc_usage_rows(
+                mat_rows,
+                category_label,
+                raw_metadata,
+                raw_desc_map,
+            )
 
-            q3_price = _find_tsc_reference_row_values(
+            total_qty = sum(qty_by_key.get(k, 0.0) for k in matrix_cols if '合计' not in k and k != '累计')
+            total_amt = sum(amt_by_key.get(k, 0.0) for k in matrix_cols if '合计' not in k and k != '累计')
+
+            def _with_summaries(source, value_kind):
+                out = dict(source)
+                if layout_category == '其他':
+                    if value_kind == 'unit':
+                        out['鲜冻品合计'] = (total_amt / total_qty) if total_qty else None
+                    else:
+                        values = [out.get('鲜品'), out.get('冻品'), out.get(SELF_PROCESSED_BUCKET)]
+                        present = [v for v in values if not _is_missing_number(v)]
+                        out['鲜冻品合计'] = sum(present) if present else None
+                    return out
+                specs = TSC_USAGE_SPECS[layout_category]
+                for kind in ('鲜品', '冻品'):
+                    keys = [f'{kind}|{spec}' for spec in specs]
+                    if value_kind == 'unit':
+                        q = sum(qty_by_key.get(k, 0.0) for k in keys)
+                        a = sum(amt_by_key.get(k, 0.0) for k in keys)
+                        out[f'{kind}合计'] = (a / q) if q else None
+                    else:
+                        values = [out.get(k) for k in keys]
+                        present = [v for v in values if not _is_missing_number(v)]
+                        out[f'{kind}合计'] = sum(present) if present else None
+                if value_kind == 'unit':
+                    out['累计'] = (total_amt / total_qty) if total_qty else None
+                else:
+                    values = [out.get('鲜品合计'), out.get('冻品合计'), out.get(SELF_PROCESSED_BUCKET)]
+                    present = [v for v in values if not _is_missing_number(v)]
+                    out['累计'] = sum(present) if present else None
+                return out
+
+            current_qty = {k: v / 1000 for k, v in qty_by_key.items() if '合计' not in k and k != '累计'}
+            current_qty = _with_summaries(current_qty, 'sum')
+            current_ratio = {
+                k: (v / total_qty if total_qty else None)
+                for k, v in qty_by_key.items() if '合计' not in k and k != '累计'
+            }
+            current_ratio = _with_summaries(current_ratio, 'sum')
+            current_unit = {
+                k: (amt_by_key.get(k, 0.0) / v if v else None)
+                for k, v in qty_by_key.items() if '合计' not in k and k != '累计'
+            }
+            current_unit = _with_summaries(current_unit, 'unit')
+
+            # Reference-period matrix values must come only from the uploaded
+            # historical system-cost workbook. Never substitute current-period
+            # amounts: doing so made newly introduced materials look as though
+            # they had 25Q4 history.
+            reference_amount = _find_tsc_matrix_reference_values(
                 df_q3,
                 mat,
                 reference_price_label,
                 quarter_label,
-                raw_cols,
-                comp_col,
-                prefer_quarter=False,
+                layout_category,
+                raw_metadata,
+                legacy_raw_cols,
+                legacy_spec_map,
+                label_kind='amount',
             )
-            q3_ratio = _find_tsc_reference_ratio_row_values(
+            if reference_amount and any(
+                not _is_missing_number(v) and abs(float(v)) > 1e-12
+                for v in reference_amount.values()
+            ):
+                reference_amount = _with_summaries(reference_amount, 'sum')
+            else:
+                reference_amount = {}
+            q3_ratio = _find_tsc_matrix_reference_values(
                 df_q3,
                 mat,
                 reference_ratio_label,
                 quarter_label,
-                raw_cols,
-                comp_col,
-                prefer_quarter=False,
+                layout_category,
+                raw_metadata,
+                legacy_raw_cols,
+                legacy_spec_map,
+                label_kind='ratio',
             )
-
-            def _reference_source_with_zero(source):
-                out = dict(source or {})
-                for _, code in raw_cols:
-                    if _is_missing_number(out.get(code)):
-                        out[code] = 0.0
-                if comp_col is not None and _is_missing_number(out.get('综合单价')):
-                    out['综合单价'] = 0.0
-                return out
-
+            q3_ratio = _with_summaries(q3_ratio, 'sum') if q3_ratio else {}
             for label, source in [
-                (f'{month_label}实际单价', raw_unit),
-                (reference_price_label, _reference_source_with_zero(q3_price)),
-                (f'{month_label}规格占比', raw_ratio),
-                (reference_ratio_label, _reference_source_with_zero(q3_ratio)),
+                (f'{month_label}实际单价', current_qty),
+                (reference_price_label, reference_amount),
+                (f'{month_label}规格占比', current_ratio),
+                (reference_ratio_label, q3_ratio),
+                ('差异', current_unit),
             ]:
                 row = {'物料号': mat, '物料描述': mat_desc, '行类型': label, '分类': category_label}
-                for _, code in raw_cols:
-                    row[code] = source.get(code)
-                row['综合单价'] = source.get('综合单价')
+                for key in matrix_cols:
+                    row[key] = source.get(key)
+                row['综合单价'] = None
                 rows.append(row)
         if not rows:
-            return pd.DataFrame(columns=base_cols + raw_codes + ['综合单价'])
+            return pd.DataFrame(columns=base_cols + matrix_cols + ['综合单价'])
         return pd.DataFrame(rows)
 
-    raw_usage_legs = build_matrix_rows(legs_for_tsc['物料号'].unique(), raw_cols_legs, comp_col_legs, df_q3_legs, '腿肉')
-    raw_usage_breast = build_matrix_rows(breast_for_tsc['物料号'].unique(), raw_cols_breast, comp_col_breast, df_q3_breast, '胸肉')
-    if not raw_cols_other:
-        raw_cols_other, spec_map_other = _build_fallback_raw_columns(other_for_tsc['物料号'].unique())
-    raw_usage_other = build_matrix_rows(other_for_tsc['物料号'].unique(), raw_cols_other, comp_col_other, df_q3_other, '其他')
+    raw_usage_legs = build_matrix_rows(legs_for_tsc['物料号'].unique(), raw_cols_legs, comp_col_legs, df_q3_legs, spec_map_legs, '腿肉')
+    raw_usage_breast = build_matrix_rows(breast_for_tsc['物料号'].unique(), raw_cols_breast, comp_col_breast, df_q3_breast, spec_map_breast, '胸肉')
+    raw_usage_other = build_matrix_rows(other_for_tsc['物料号'].unique(), raw_cols_other, comp_col_other, df_q3_other, spec_map_other, '其他')
+    raw_usage_special = build_matrix_rows(
+        special_for_tsc['物料号'].unique(),
+        raw_cols_special,
+        comp_col_special,
+        df_q3_special,
+        spec_map_special,
+        '特殊',
+    )
+    spec_map_legs = {key: key.split('|', 1)[-1] for key in _tsc_matrix_columns('腿肉')}
+    spec_map_breast = {key: key.split('|', 1)[-1] for key in _tsc_matrix_columns('胸肉')}
+    spec_map_other = {key: key for key in _tsc_matrix_columns('其他')}
+    spec_map_special = {key: key.split('|', 1)[-1] for key in _tsc_matrix_columns('特殊')}
+    custom_raw_usage = {}
+    custom_spec_maps = {}
+    for category, part in custom_parts_for_tsc.items():
+        legacy_raw_cols, legacy_comp_col, q3_df, legacy_spec_map = reference_layouts.get(
+            category,
+            ([], None, None, {}),
+        )
+        custom_raw_usage[category] = build_matrix_rows(
+            part['物料号'].unique(),
+            legacy_raw_cols,
+            legacy_comp_col,
+            q3_df,
+            legacy_spec_map,
+            category,
+        )
+        custom_spec_maps[category] = {key: key for key in _tsc_matrix_columns(category)}
 
     # Build BB2-style detail sheets
     totals = {}
@@ -2475,8 +3464,20 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     bb2 = pd.DataFrame(bb2_rows)
     if '物料号' not in bb2.columns:
         bb2 = pd.DataFrame(columns=['物料号'])
-    bb2 = bb2[bb2['物料号'].astype(str).str.startswith('3900')].copy()
-    order_map = {'胸肉': 0, '腿肉': 1, '其他': 2}
+    if '分类' in bb2.columns:
+        bb2 = bb2[
+            bb2.apply(
+                lambda row: _include_detail_material(row.get('物料号', ''), row.get('分类', '')),
+                axis=1,
+            )
+        ].copy()
+    else:
+        bb2 = bb2[bb2['物料号'].astype(str).str.startswith('3900')].copy()
+
+    # 排除所有原料描述都含“碎肉”的物料
+    if excluded_all_scrap_desc_mats and not bb2.empty:
+        bb2 = bb2[~bb2["物料号"].astype(str).isin(excluded_all_scrap_desc_mats)].copy()
+    order_map = {'胸肉': 0, '腿肉': 1, '特殊': 2, '其他': 3}
     bb2['分类序'] = bb2['分类'].map(order_map).fillna(2)
     bb2 = bb2.sort_values(['分类序', '物料号'])
     bb2 = bb2.drop(columns=['分类序'])
@@ -2486,11 +3487,21 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
     bb2_legs = bb2[bb2['物料号'].isin(legs['物料号'])].copy()
     bb2_breast = bb2[bb2['物料号'].isin(breast['物料号'])].copy()
     bb2_other = bb2[bb2['物料号'].isin(other['物料号'])].copy()
+    bb2_special = bb2[bb2['物料号'].isin(special['物料号'])].copy()
+    custom_category_outputs = {
+        category: {
+            'tsc': part,
+            'bb2': bb2[bb2['物料号'].isin(part['物料号'])].copy(),
+            'raw_usage': custom_raw_usage[category],
+            'spec_map': custom_spec_maps[category],
+        }
+        for category, part in custom_parts_for_tsc.items()
+    }
 
     labor_records = []
     for mat, v in agg.items():
         mat_norm = _normalize_mat(v.get('物料号', ''))
-        if not str(mat_norm).startswith('3900'):
+        if not _include_detail_material(mat_norm, v.get('分类', '')):
             continue
         amt = v.get('人工费用实际额', 0.0)
         in_qty = v.get('入库数量', 0.0)
@@ -2531,23 +3542,50 @@ def compute(compare_file, rawlist_file, q3_file, map_file, sheet_name=None, mont
         )
         labor_df = pd.concat([total_row, labor_df], ignore_index=True)
 
+    special_market_category_map = {
+        _normalize_mat(mat): market_category_mapping.get(_normalize_mat(mat), '其他')
+        for mat in special_for_tsc['物料号'].unique()
+        if _normalize_mat(mat)
+    }
+    special_factor_map = {
+        _normalize_mat(mat): _scrap_factor_for_category(
+            '特殊',
+            v.get('物料描述', ''),
+            v.get('物料号', ''),
+            v.get('存在负值实际数量', False),
+            v.get('其他系数'),
+            v.get('计价系数'),
+        )
+        for mat, v in agg.items()
+        if v.get('分类') == '特殊' and _normalize_mat(mat)
+    }
+
     return (
         legs_for_tsc,
         breast_for_tsc,
         other_for_tsc,
+        special_for_tsc,
         bb2,
         bb2_legs,
         bb2_breast,
         bb2_other,
+        bb2_special,
         raw_usage_legs,
         raw_usage_breast,
         raw_usage_other,
+        raw_usage_special,
         spec_map_legs,
         spec_map_breast,
         spec_map_other,
+        spec_map_special,
         finished_df,
         labor_df,
         semi_category,
+        special_market_category_map,
+        special_factor_map,
+        custom_category_outputs,
+        byproduct_factor_map,
+        factor_conflicts,
     )
 
 
@@ -2573,12 +3611,31 @@ def to_excel_bytes(
     market_price_file=None,
     quarter_label=DEFAULT_QUARTER_LABEL,
     market_plant_code=None,
+    special=None,
+    bb2_special=None,
+    raw_usage_special=None,
+    spec_map_special=None,
+    special_market_category_map=None,
+    special_factor_map=None,
+    custom_category_outputs=None,
+    byproduct_factor_map_override=None,
 ):
     output = io.BytesIO()
     fmt_money = '{:,.2f}'
     fmt_pct = '{:.0%}'
     fmt_int = '{:,.0f}'
-    byproduct_factor_map = _current_byproduct_factor_map()
+    byproduct_factor_map = dict(byproduct_factor_map_override or _current_byproduct_factor_map())
+    special = special.copy() if isinstance(special, pd.DataFrame) else other.iloc[0:0].copy()
+    bb2_special = bb2_special.copy() if isinstance(bb2_special, pd.DataFrame) else bb2_all.iloc[0:0].copy()
+    raw_usage_special = (
+        raw_usage_special.copy()
+        if isinstance(raw_usage_special, pd.DataFrame)
+        else raw_usage_other.iloc[0:0].copy()
+    )
+    spec_map_special = dict(spec_map_special or {})
+    special_market_category_map = dict(special_market_category_map or {})
+    special_factor_map = dict(special_factor_map or {})
+    custom_category_outputs = dict(custom_category_outputs or {})
 
     def _is_num(x):
         return isinstance(x, (int, float)) and not isinstance(x, bool)
@@ -2741,12 +3798,14 @@ def to_excel_bytes(
     legs_raw_for_tsc = _drop_scrap_tsc_mats_for_export(legs)
     breast_raw_for_tsc = _drop_scrap_tsc_mats_for_export(breast)
     other_raw_for_tsc = _drop_scrap_tsc_mats_for_export(other)
+    special_raw_for_tsc = _drop_scrap_tsc_mats_for_export(special)
     # Display/export of non-TSC sections can keep formatted style.
     legs = apply_formats(legs)
     breast = apply_formats(breast)
     other = apply_formats(other)
+    special = apply_formats(special)
 
-    def build_tsc_sheet(tsc_df, raw_usage_df, spec_map):
+    def build_tsc_sheet(tsc_df, raw_usage_df, spec_map, category_label):
         tsc_df = tsc_df.copy()
         raw_usage_df = raw_usage_df.copy()
         # raw_usage_df 已按 TSC 展示规则过滤（例如：碎肉半成品不展示）。
@@ -2792,13 +3851,20 @@ def to_excel_bytes(
             + ['综合单价']
             + ['修形前原料综合耗用单价', '修形利用率', '损耗率', '半成品原料成本', '半成品修形人工成本', '半成品总成本']
             + ['半成品入库量', 'BOM', 'BOM占比', '折扣比例']
+            + TSC_BYPRODUCT_EVIDENCE_COLS
         )
         # Keep only columns that exist
         ordered_cols = [c for c in ordered_cols if c in merged.columns]
         header1 = {c: c for c in ordered_cols}
         header2 = {c: '' for c in ordered_cols}
-        for code in raw_cols:
-            header2[code] = spec_map.get(code, '')
+        for key in raw_cols:
+            if '|' in key:
+                kind, spec = key.split('|', 1)
+                header1[key] = kind
+                header2[key] = spec
+            else:
+                header1[key] = key
+                header2[key] = key
         if '综合单价' in ordered_cols:
             header2['综合单价'] = '综合单价'
         if '折扣比例' in ordered_cols:
@@ -2816,13 +3882,20 @@ def to_excel_bytes(
         for c in cost_cols:
             if c in header0:
                 header0[c] = '修形后成本'
+        if raw_cols:
+            header0[raw_cols[0]] = '修形前原料耗用'
         # Keep numeric values as-is; formatting should be applied at worksheet layer.
         merged_vals = merged[ordered_cols].copy()
 
-        # x月实际单价行：综合单价对齐为“修形前原料综合耗用单价”
+        # 综合单价沿用右侧成本口径；矩阵本身按数量/金额/占比/规格单价展示。
         if '行类型' in merged_vals.columns and '综合单价' in merged_vals.columns and '修形前原料综合耗用单价' in merged_vals.columns:
-            month_price_mask = merged_vals['行类型'].astype(str).eq(f'{month_label}实际单价')
-            merged_vals.loc[month_price_mask, '综合单价'] = merged_vals.loc[month_price_mask, '修形前原料综合耗用单价']
+            row_labels = merged_vals['行类型'].astype(str)
+            force_mask = row_labels.eq(f'{month_label}实际单价') | row_labels.eq('差异')
+            merged_vals.loc[force_mask, '综合单价'] = merged_vals.loc[force_mask, '修形前原料综合耗用单价']
+            reference_mask = row_labels.str.contains('实际单价', regex=False) & ~force_mask
+            missing_comp = merged_vals['综合单价'].isna()
+            fill_mask = reference_mask & missing_comp
+            merged_vals.loc[fill_mask, '综合单价'] = merged_vals.loc[fill_mask, '修形前原料综合耗用单价']
 
         # 右侧增加“折扣比例”：按修行后原料物料号取值，只在每组首行显示，后续样式阶段会随物料组合并。
         if '折扣比例' in ordered_cols:
@@ -2836,15 +3909,57 @@ def to_excel_bytes(
             ignore_index=True,
         )
 
-    tsc_legs = build_tsc_sheet(legs_raw_for_tsc, raw_usage_legs, spec_map_legs)
-    tsc_breast = build_tsc_sheet(breast_raw_for_tsc, raw_usage_breast, spec_map_breast)
-    tsc_other = build_tsc_sheet(other_raw_for_tsc, raw_usage_other, spec_map_other)
+    tsc_legs = build_tsc_sheet(legs_raw_for_tsc, raw_usage_legs, spec_map_legs, '腿肉')
+    tsc_breast = build_tsc_sheet(breast_raw_for_tsc, raw_usage_breast, spec_map_breast, '胸肉')
+    tsc_other = build_tsc_sheet(other_raw_for_tsc, raw_usage_other, spec_map_other, '其他')
+    tsc_special = build_tsc_sheet(special_raw_for_tsc, raw_usage_special, spec_map_special, '特殊')
+    custom_tsc_frames = {}
+    custom_bb2_frames = {}
+    for category, payload in custom_category_outputs.items():
+        custom_tsc_frames[category] = build_tsc_sheet(
+            payload.get('tsc', other_raw_for_tsc.iloc[0:0].copy()),
+            payload.get('raw_usage', raw_usage_other.iloc[0:0].copy()),
+            payload.get('spec_map', {}),
+            category,
+        )
+        custom_bb2_frames[category] = payload.get('bb2', bb2_all.iloc[0:0].copy())
+    all_tsc_items = [
+        ('腿肉TSC', tsc_legs),
+        ('胸肉TSC', tsc_breast),
+        ('其他TSC', tsc_other),
+        ('特殊TSC', tsc_special),
+    ] + [(f'{category}TSC', frame) for category, frame in custom_tsc_frames.items()]
+    all_tsc_with_detail = [
+        ('腿肉TSC', tsc_legs, bb2_legs),
+        ('胸肉TSC', tsc_breast, bb2_breast),
+        ('其他TSC', tsc_other, bb2_other),
+        ('特殊TSC', tsc_special, bb2_special),
+    ] + [
+        (f'{category}TSC', custom_tsc_frames[category], custom_bb2_frames[category])
+        for category in custom_tsc_frames
+    ]
+    custom_detail_items = [
+        (category, custom_bb2_frames[category], category)
+        for category in custom_bb2_frames
+    ]
     market_price_map = _load_market_price_map(market_price_file)
-    market_legs = market_breast = None
+    market_legs = market_breast = market_special = None
     if market_price_file is not None:
         market_plant = market_plant_code or prefix
         market_legs = _build_market_comparison_sheet(tsc_legs, market_plant, '腿肉', month_label, market_price_map, quarter_label)
         market_breast = _build_market_comparison_sheet(tsc_breast, market_plant, '胸肉', month_label, market_price_map, quarter_label)
+        market_special = _build_market_comparison_sheet(
+            tsc_special,
+            market_plant,
+            '其他',
+            month_label,
+            market_price_map,
+            quarter_label,
+            market_category_by_material=special_market_category_map,
+            calculation_category='特殊',
+            factor_by_material=special_factor_map,
+            market_scope='特殊',
+        )
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         apply_bb2_formats(finished_df).to_excel(writer, index=False, sheet_name=f'成品-{month_label}')
         apply_bb2_formats(labor_df).to_excel(writer, index=False, sheet_name='人工')
@@ -2859,6 +3974,18 @@ def to_excel_bytes(
             market_breast.to_excel(writer, index=False, sheet_name='胸肉行情-较季度', header=False)
         apply_bb2_formats(bb2_other).to_excel(writer, index=False, sheet_name=f'{prefix}其他')
         tsc_other.to_excel(writer, index=False, sheet_name='其他TSC', header=False)
+        apply_bb2_formats(bb2_special).to_excel(writer, index=False, sheet_name='特殊')
+        tsc_special.to_excel(writer, index=False, sheet_name='特殊TSC', header=False)
+        for category, detail_df in custom_bb2_frames.items():
+            apply_bb2_formats(detail_df).to_excel(writer, index=False, sheet_name=category)
+            custom_tsc_frames[category].to_excel(
+                writer,
+                index=False,
+                sheet_name=f'{category}TSC',
+                header=False,
+            )
+        if market_special is not None:
+            market_special.to_excel(writer, index=False, sheet_name='特殊行情-较季度', header=False)
 
         header_fill = PatternFill(fill_type='solid', fgColor='FFFF00')
         header_align = Alignment(horizontal='center', vertical='center', wrap_text=True)
@@ -2881,6 +4008,32 @@ def to_excel_bytes(
                 '半成品总成本',
             ]
             cols = list(tsc_df.columns)
+            fixed_cols = {
+                '产品族', '修行后原料', '使用半成品规格', '行类型', '影响口径', '综合单价',
+                '修形前原料综合耗用单价', '修形利用率', '损耗率',
+                '半成品原料成本', '半成品修形人工成本', '半成品总成本',
+                '半成品入库量', 'BOM', 'BOM占比', '折扣比例',
+                '基期行情价', '当前行情价',
+            } | set(TSC_BYPRODUCT_EVIDENCE_COLS)
+            raw_cols = [c for c in cols if c not in fixed_cols]
+            raw_idxs = [cols.index(c) + 1 for c in raw_cols]
+            if raw_idxs:
+                ws.merge_cells(
+                    start_row=1,
+                    start_column=min(raw_idxs),
+                    end_row=1,
+                    end_column=max(raw_idxs),
+                )
+            for kind in ('鲜品', '冻品'):
+                kind_cols = [c for c in raw_cols if c.startswith(f'{kind}|') or c == f'{kind}合计']
+                kind_idxs = [cols.index(c) + 1 for c in kind_cols]
+                if kind_idxs:
+                    ws.merge_cells(
+                        start_row=2,
+                        start_column=min(kind_idxs),
+                        end_row=2,
+                        end_column=max(kind_idxs),
+                    )
             cost_idxs = [cols.index(c) + 1 for c in cost_cols if c in cols]
             if cost_idxs:
                 ws.merge_cells(
@@ -2889,6 +4042,12 @@ def to_excel_bytes(
                     end_row=1,
                     end_column=max(cost_idxs),
                 )
+            green_fill = PatternFill(fill_type='solid', fgColor='92D050')
+            total_cols = [c for c in raw_cols if c.endswith('合计') or c == '累计']
+            for name in total_cols:
+                col = cols.index(name) + 1
+                for row in range(3, ws.max_row + 1):
+                    ws.cell(row=row, column=col).fill = green_fill
             # set specific column widths for readability
             col_widths = {
                 '使用半成品规格': 28,
@@ -3026,7 +4185,8 @@ def to_excel_bytes(
 
         def _align_tsc_sheet(ws, tsc_df):
             cols = list(tsc_df.columns)
-            left_cols = {'产品族', '修行后原料', '使用半成品规格', '物料号', '物料描述', '影响口径', 'BOM'}
+            left_cols = {'产品族', '修行后原料', '使用半成品规格', '物料号', '物料描述', '影响口径', 'BOM',
+                         '副产品计价明细', '副产品分类来源'}
             center_cols = {
                 '行类型', '综合单价',
                 '修形前原料综合耗用单价', '修形利用率', '损耗率',
@@ -3056,7 +4216,8 @@ def to_excel_bytes(
                 '修形前原料综合耗用单价', '修形利用率', '损耗率',
                 '半成品原料成本', '半成品修形人工成本', '半成品总成本',
                 '半成品入库量', 'BOM', 'BOM占比', '折扣比例',
-            }
+                '基期行情价', '当前行情价',
+            } | set(TSC_BYPRODUCT_EVIDENCE_COLS)
             raw_cols = [c for c in cols if c not in fixed_cols]
 
             fmt_unit = '0.00;[Red](0.00);0.00'
@@ -3080,9 +4241,9 @@ def to_excel_bytes(
                 is_diff_row = (row_type == '差异')
                 is_impact_row = (row_type == '对半成品成本的影响')
 
-                # Raw matrix + 综合单价 follows row type.
-                target_cols = raw_cols + (['综合单价'] if '综合单价' in col_idx else [])
-                for name in target_cols:
+                # Matrix rows: current quantity (t), reference amount (k CNY),
+                # ratios, then current specification unit price.
+                for name in raw_cols:
                     c = col_idx.get(name)
                     if not c:
                         continue
@@ -3090,9 +4251,17 @@ def to_excel_bytes(
                     if not isinstance(cell.value, (int, float)) or isinstance(cell.value, bool):
                         continue
                     if is_price_row:
-                        cell.number_format = fmt_unit_keep_zero if is_reference_price_row else fmt_unit
+                        cell.number_format = fmt_qty
                     elif is_ratio_row:
                         cell.number_format = fmt_pct0
+                    elif is_diff_row:
+                        cell.number_format = fmt_unit
+
+                c_comp = col_idx.get('综合单价')
+                if c_comp:
+                    cell = ws.cell(r, c_comp)
+                    if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
+                        cell.number_format = fmt_unit_keep_zero if is_reference_price_row else fmt_unit
 
                 # Cost block
                 for name in ['修形前原料综合耗用单价', '半成品原料成本', '半成品修形人工成本', '半成品总成本']:
@@ -3133,24 +4302,34 @@ def to_excel_bytes(
                     if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
                         cell.number_format = fmt_qty
 
-                for pct_name in ['BOM占比', '折扣比例']:
+                for pct_name in ['BOM占比', '折扣比例'] + TSC_BYPRODUCT_EVIDENCE_COLS[:4]:
                     c_pct = col_idx.get(pct_name)
                     if c_pct:
                         cell = ws.cell(r, c_pct)
                         if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
-                            cell.number_format = fmt_pct1 if pct_name == 'BOM占比' else fmt_pct0
+                            cell.number_format = fmt_pct1 if pct_name != '折扣比例' else fmt_pct0
 
-        def _hide_tsc_detail_columns(ws, tsc_df):
+                for price_name in ['基期行情价', '当前行情价']:
+                    c_price = col_idx.get(price_name)
+                    if c_price:
+                        cell = ws.cell(r, c_price)
+                        if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
+                            cell.number_format = fmt_unit
+
+        def _show_tsc_matrix_columns(ws, tsc_df):
             cols = list(tsc_df.columns)
             if not cols:
                 return
-            col_idx = {name: i + 1 for i, name in enumerate(cols)}
-            impact_col = col_idx.get('影响口径')
-            comp_col = col_idx.get('综合单价')
-            if not impact_col or not comp_col or comp_col <= impact_col:
-                return
-            for c in range(impact_col + 1, comp_col + 1):
-                ws.column_dimensions[get_column_letter(c)].hidden = True
+            fixed_cols = {
+                '产品族', '修行后原料', '使用半成品规格', '行类型', '影响口径', '综合单价',
+                '修形前原料综合耗用单价', '修形利用率', '损耗率',
+                '半成品原料成本', '半成品修形人工成本', '半成品总成本',
+                '半成品入库量', 'BOM', 'BOM占比', '折扣比例',
+                '基期行情价', '当前行情价',
+            } | set(TSC_BYPRODUCT_EVIDENCE_COLS)
+            for idx, name in enumerate(cols, start=1):
+                if name not in fixed_cols:
+                    ws.column_dimensions[get_column_letter(idx)].hidden = False
 
         def _style_other_rows(ws):
             # apply blue fill for rows where 分类 == '其他' (only selected columns)
@@ -3246,7 +4425,8 @@ def to_excel_bytes(
             if '分类' not in labor_src_df.columns:
                 return
 
-            src = labor_src_df[labor_src_df['分类'].isin(['胸肉', '腿肉', '其他'])].copy()
+            categories = ['胸肉', '腿肉', '特殊', '其他'] + sorted(custom_bb2_frames)
+            src = labor_src_df[labor_src_df['分类'].isin(categories)].copy()
             if src.empty:
                 return
 
@@ -3256,24 +4436,17 @@ def to_excel_bytes(
                 else:
                     src[c] = 0
 
-            chest_qty = round(float(src.loc[src['分类'] == '胸肉', '入库数量'].sum()), 2)
-            leg_qty = round(float(src.loc[src['分类'] == '腿肉', '入库数量'].sum()), 2)
-            other_qty = round(float(src.loc[src['分类'] == '其他', '入库数量'].sum()), 2)
-            chest_amt = round(float(src.loc[src['分类'] == '胸肉', '实际金额'].sum()), 2)
-            leg_amt = round(float(src.loc[src['分类'] == '腿肉', '实际金额'].sum()), 2)
-            other_amt = round(float(src.loc[src['分类'] == '其他', '实际金额'].sum()), 2)
-
-            chest_ratio = (chest_amt / chest_qty) if chest_qty else None
-            leg_ratio = (leg_amt / leg_qty) if leg_qty else None
-            other_ratio = (other_amt / other_qty) if other_qty else None
+            quantities = [round(float(src.loc[src['分类'] == cat, '入库数量'].sum()), 2) for cat in categories]
+            amounts = [round(float(src.loc[src['分类'] == cat, '实际金额'].sum()), 2) for cat in categories]
+            ratios = [(amt / qty) if qty else None for qty, amt in zip(quantities, amounts)]
 
             start_col = ws.max_column + 2
             start_row = 1
-            headers = ['胸肉', '腿肉', '其他']
+            headers = categories
             data_rows = [
-                [chest_qty, leg_qty, other_qty],
-                [chest_amt, leg_amt, other_amt],
-                [chest_ratio, leg_ratio, other_ratio],
+                quantities,
+                amounts,
+                ratios,
             ]
 
             thin = Side(border_style='thin', color='000000')
@@ -3295,9 +4468,8 @@ def to_excel_bytes(
                     else:
                         cell.number_format = '0.00'
 
-            ws.column_dimensions[get_column_letter(start_col)].width = 12
-            ws.column_dimensions[get_column_letter(start_col + 1)].width = 12
-            ws.column_dimensions[get_column_letter(start_col + 2)].width = 12
+            for offset in range(len(categories)):
+                ws.column_dimensions[get_column_letter(start_col + offset)].width = 12
 
         def _fill_desc_blanks(ws):
             # fill blank descriptions by carrying forward within same material
@@ -3319,14 +4491,17 @@ def to_excel_bytes(
                 else:
                     last_desc[key] = desc_cell.value
 
-        for sheet_name in ['半成品', f'{prefix}腿肉', f'{prefix}胸肉', f'{prefix}其他']:
+        for sheet_name in [
+            '半成品', f'{prefix}腿肉', f'{prefix}胸肉', f'{prefix}其他', '特殊',
+            *custom_bb2_frames.keys(),
+        ]:
             if sheet_name in writer.book.sheetnames:
                 _style_bb2_headers(writer.book[sheet_name])
                 _align_bb2_sheet(writer.book[sheet_name])
                 _style_labor_rows(writer.book[sheet_name])
                 _fill_desc_blanks(writer.book[sheet_name])
                 _apply_number_formats(writer.book[sheet_name], header_row=1, start_data_row=2)
-                if sheet_name in {'半成品', f'{prefix}其他'}:
+                if sheet_name in {'半成品', f'{prefix}其他', *custom_bb2_frames.keys()}:
                     _style_other_rows(writer.book[sheet_name])
 
         finished_sheet = f'成品-{month_label}'
@@ -3360,26 +4535,23 @@ def to_excel_bytes(
             _append_labor_summary(ws_labor, labor_df)
             _apply_number_formats(ws_labor, header_row=2, start_data_row=1)
 
-        for sheet_name, tsc_df in [
-            ('腿肉TSC', tsc_legs),
-            ('胸肉TSC', tsc_breast),
-            ('其他TSC', tsc_other),
-        ]:
+        for sheet_name, tsc_df in all_tsc_items:
             _style_tsc_headers(writer.book[sheet_name], tsc_df)
             _align_tsc_sheet(writer.book[sheet_name], tsc_df)
             _apply_tsc_number_formats(writer.book[sheet_name], tsc_df)
-            _hide_tsc_detail_columns(writer.book[sheet_name], tsc_df)
+            _show_tsc_matrix_columns(writer.book[sheet_name], tsc_df)
 
         for sheet_name, market_df in [
             ('腿肉行情-较季度', market_legs),
             ('胸肉行情-较季度', market_breast),
+            ('特殊行情-较季度', market_special),
         ]:
             if market_df is None or sheet_name not in writer.book.sheetnames:
                 continue
             _style_tsc_headers(writer.book[sheet_name], market_df)
             _align_tsc_sheet(writer.book[sheet_name], market_df)
             _apply_tsc_number_formats(writer.book[sheet_name], market_df)
-            _hide_tsc_detail_columns(writer.book[sheet_name], market_df)
+            _show_tsc_matrix_columns(writer.book[sheet_name], market_df)
 
         def _fill_tsc_instock_qty(ws, tsc_df, bb2_df):
             cols = list(tsc_df.columns)
@@ -3431,11 +4603,7 @@ def to_excel_bytes(
                     cell.number_format = qty_fmt
                     cell.alignment = Alignment(horizontal='center', vertical='center')
 
-        for sheet_name, tsc_df, bb2_df in [
-            ('腿肉TSC', tsc_legs, bb2_legs),
-            ('胸肉TSC', tsc_breast, bb2_breast),
-            ('其他TSC', tsc_other, bb2_other),
-        ]:
+        for sheet_name, tsc_df, bb2_df in all_tsc_with_detail:
             _fill_tsc_instock_qty(writer.book[sheet_name], tsc_df, bb2_df)
 
         def _merge_same_spec(ws, tsc_df):
@@ -3513,17 +4681,14 @@ def to_excel_bytes(
                 current_mat = key_mat
                 merge_start = r
 
-        for sheet_name, tsc_df in [
-            ('腿肉TSC', tsc_legs),
-            ('胸肉TSC', tsc_breast),
-            ('其他TSC', tsc_other),
-        ]:
+        for sheet_name, tsc_df in all_tsc_items:
             _merge_same_spec(writer.book[sheet_name], tsc_df)
             _merge_product_group(writer.book[sheet_name], tsc_df)
 
         for sheet_name, market_df in [
             ('腿肉行情-较季度', market_legs),
             ('胸肉行情-较季度', market_breast),
+            ('特殊行情-较季度', market_special),
         ]:
             if market_df is None or sheet_name not in writer.book.sheetnames:
                 continue
@@ -3609,6 +4774,13 @@ def to_excel_bytes(
             if labor_rows.empty:
                 return
 
+            # Synthetic custom groups (for example, 全翅分割) can replace
+            # several source material ids. Each resulting labor row already
+            # carries the complete group totals, so summing all of them would
+            # multiply quantity and amount by the number of matched source
+            # descriptions. Keep one complete row per synthetic group key.
+            labor_rows = _deduplicate_synthetic_labor_rows(labor_rows, category_label)
+
             before_qty = float(labor_rows['调整后实际量'].sum())
             before_amt = float(labor_rows['调整后实际额'].sum())
             after_qty = float(labor_rows['入库数量'].sum())
@@ -3619,7 +4791,7 @@ def to_excel_bytes(
             # 参考表：碎肉单价 = 分割前单价 * 系数；其他按物料描述分别取系数后汇总。
             before_unit = (before_amt / before_qty) if before_qty else None
             category_label = str(category_label).strip()
-            if category_label == '其他':
+            if category_label not in {'腿肉', '胸肉'}:
                 desc_col = '物料描述(不含琵琶腿/全腿和无抗）' if '物料描述(不含琵琶腿/全腿和无抗）' in labor_rows.columns else '物料描述'
                 labor_rows[desc_col] = labor_rows[desc_col].fillna('').astype(str).str.strip()
                 labor_rows['物料号'] = labor_rows['物料号'].apply(_normalize_mat)
@@ -3633,8 +4805,26 @@ def to_excel_bytes(
                 other_factor_map = {}
                 if not neg_detail.empty:
                     neg_detail['负值数量'] = neg_detail['实际数量'].abs()
+
+                    def _detail_factor(row):
+                        subtype = _byproduct_type_from_desc(
+                            row['原料描述'], row['原料号'], row.get('物料描述', '')
+                        )
+                        semi_pair = byproduct_factor_map.get(row['物料号'])
+                        if subtype and semi_pair is not None:
+                            value = _factor_for_type(semi_pair, subtype, default=None)
+                            if value is not None:
+                                return value
+                        raw_value = byproduct_factor_map.get(row['原料号'])
+                        return _factor_scalar(
+                            raw_value if raw_value is not None else _scrap_factor_for_other_desc(
+                                row['原料描述'], row['原料号']
+                            ),
+                            default=1.0,
+                        )
+
                     neg_detail['负值系数'] = neg_detail.apply(
-                        lambda r: _scrap_factor_for_other_desc(r['原料描述'], r['原料号']),
+                        _detail_factor,
                         axis=1,
                     )
                     neg_detail['系数分子'] = neg_detail['负值数量'] * neg_detail['负值系数']
@@ -3648,7 +4838,10 @@ def to_excel_bytes(
                     )
                     other_factor_map = dict(zip(factor_grp['物料号'], factor_grp['其他系数']))
                 # 业务口径：副产品计价系数以“副产品计价原则系数表”为准。
-                other_factor_map.update(byproduct_factor_map)
+                other_factor_map.update({
+                    mat: _factor_scalar(value, default=1.0)
+                    for mat, value in byproduct_factor_map.items()
+                })
                 labor_grp['碎肉量_正'] = labor_grp['碎肉量'].apply(lambda x: abs(float(x)))
                 labor_grp['分割前单价'] = labor_grp.apply(
                     lambda r: (float(r['调整后实际额']) / float(r['调整后实际量'])) if float(r['调整后实际量']) else None,
@@ -3868,10 +5061,7 @@ def to_excel_bytes(
                     break
             if not target_col:
                 return
-            start_row = 5 if ws.title in (
-                '腿肉TSC', '胸肉TSC', '其他TSC',
-                '腿肉行情-较季度', '胸肉行情-较季度',
-            ) else 2
+            start_row = 5 if (ws.title.endswith('TSC') or '行情-较季度' in ws.title) else 2
             for r in range(start_row, ws.max_row + 1):
                 cell = ws.cell(r, target_col)
                 if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
@@ -3895,7 +5085,13 @@ def to_excel_bytes(
 
         def _remove_thousand_sep_for_main_ids(ws):
             # XX腿肉/XX胸肉: keep main-table material/raw ids as plain integers without touching appended blocks.
-            if ws.title.endswith('TSC') or not (ws.title.endswith('腿肉') or ws.title.endswith('胸肉') or ws.title.endswith('其他')):
+            if ws.title.endswith('TSC') or not (
+                ws.title.endswith('腿肉')
+                or ws.title.endswith('胸肉')
+                or ws.title.endswith('其他')
+                or ws.title == '特殊'
+                or ws.title in custom_bb2_frames
+            ):
                 return
             target_cols = []
             for c in range(1, ws.max_column + 1):
@@ -3919,7 +5115,13 @@ def to_excel_bytes(
 
         def _remove_thousand_sep_for_append_ids(ws):
             # XX腿肉/XX胸肉: keep appended raw/semi id columns as plain integers without thousand separators.
-            if ws.title.endswith('TSC') or not (ws.title.endswith('腿肉') or ws.title.endswith('胸肉') or ws.title.endswith('其他')):
+            if ws.title.endswith('TSC') or not (
+                ws.title.endswith('腿肉')
+                or ws.title.endswith('胸肉')
+                or ws.title.endswith('其他')
+                or ws.title == '特殊'
+                or ws.title in custom_bb2_frames
+            ):
                 return
             labor_head = None
             for r in range(1, ws.max_row + 1):
@@ -3970,16 +5172,19 @@ def to_excel_bytes(
             (f'{prefix}腿肉', bb2_legs, '腿肉'),
             (f'{prefix}胸肉', bb2_breast, '胸肉'),
             (f'{prefix}其他', bb2_other, '其他'),
-        ]:
+            ('特殊', bb2_special, '特殊'),
+        ] + custom_detail_items:
             if sheet_name in writer.book.sheetnames:
                 _append_labor_cost_block(writer.book[sheet_name], bb2_df, category_label)
                 _append_semi_block(writer.book[sheet_name], _build_semi_summary(bb2_df))
 
         # 网格线：TSC + XX腿肉/XX胸肉/XX其他
         for sheet_name in [
-            f'{prefix}腿肉', f'{prefix}胸肉', f'{prefix}其他',
-            '腿肉TSC', '胸肉TSC', '其他TSC',
-            '腿肉行情-较季度', '胸肉行情-较季度',
+            f'{prefix}腿肉', f'{prefix}胸肉', f'{prefix}其他', '特殊',
+            '腿肉TSC', '胸肉TSC', '其他TSC', '特殊TSC',
+            '腿肉行情-较季度', '胸肉行情-较季度', '特殊行情-较季度',
+            *custom_bb2_frames.keys(),
+            *(f'{category}TSC' for category in custom_tsc_frames),
         ]:
             if sheet_name in writer.book.sheetnames:
                 _apply_grid_borders(writer.book[sheet_name])
@@ -3994,7 +5199,7 @@ def to_excel_bytes(
             _center_dash_cells(ws)
 
         for ws in writer.book.worksheets:
-            if ws.title in ('腿肉TSC', '胸肉TSC', '其他TSC', '腿肉行情-较季度', '胸肉行情-较季度'):
+            if ws.title.endswith('TSC') or '行情-较季度' in ws.title:
                 _autofit(ws, min_width=10, max_width=50, padding=4)
             else:
                 _autofit(ws)
@@ -4006,6 +5211,7 @@ def to_excel_bytes(
 
 if file_compare and file_rawlist and file_q3 and file_map:
     st.session_state.pop('download_data', None)
+    st.session_state.pop('cost_calculation_notices', None)
     try:
         month_label = _month_label_from_filename(file_compare.name)
         quarter_label = _quarter_label_from_filename(file_q3.name)
@@ -4014,19 +5220,28 @@ if file_compare and file_rawlist and file_q3 and file_map:
             legs_df,
             breast_df,
             other_df,
+            special_df,
             bb2_all,
             bb2_legs,
             bb2_breast,
             bb2_other,
+            bb2_special,
             raw_usage_legs,
             raw_usage_breast,
             raw_usage_other,
+            raw_usage_special,
             spec_map_legs,
             spec_map_breast,
             spec_map_other,
+            spec_map_special,
             finished_df,
             labor_df,
             semi_category,
+            special_market_category_map,
+            special_factor_map,
+            custom_category_outputs,
+            effective_byproduct_factor_map,
+            factor_conflicts,
         ) = compute(
             file_compare,
             file_rawlist,
@@ -4043,8 +5258,22 @@ if file_compare and file_rawlist and file_q3 and file_map:
         display_legs = _drop_hidden_cols(legs_df)
         display_breast = _drop_hidden_cols(breast_df)
         display_other = _drop_hidden_cols(other_df)
+        display_special = _drop_hidden_cols(special_df)
+        display_custom = {
+            category: _drop_hidden_cols(payload.get('tsc', pd.DataFrame()))
+            for category, payload in custom_category_outputs.items()
+        }
 
         st.success('计算完成')
+        st.caption('副产品类别按物料描述识别：出现“淤血”或“断骨”的归淤血断骨；规格不符优先归规格外；带骨产品未明确标注类别的副产品归规格外。')
+        factor_conflict_rows = [
+            row for row in factor_conflicts
+            if not row.get('类型')
+        ]
+        if factor_conflict_rows:
+            st.warning('检测到副产品系数冲突，已优先采用单独上传的系数表。')
+            st.dataframe(pd.DataFrame(factor_conflict_rows), use_container_width=True)
+        st.session_state['cost_calculation_notices'] = [row for row in factor_conflicts if row.get('类型')]
         if not display_legs.empty:
             st.subheader('腿肉')
             st.dataframe(_format_tsc_display(display_legs), use_container_width=True)
@@ -4054,7 +5283,20 @@ if file_compare and file_rawlist and file_q3 and file_map:
         if not display_other.empty:
             st.subheader('其他')
             st.dataframe(_format_tsc_display(display_other), use_container_width=True)
-        if display_legs.empty and display_breast.empty and display_other.empty:
+        if not display_special.empty:
+            st.subheader('特殊')
+            st.dataframe(_format_tsc_display(display_special), use_container_width=True)
+        for category, display_df in display_custom.items():
+            if not display_df.empty:
+                st.subheader(category)
+                st.dataframe(_format_tsc_display(display_df), use_container_width=True)
+        if (
+            display_legs.empty
+            and display_breast.empty
+            and display_other.empty
+            and display_special.empty
+            and all(df.empty for df in display_custom.values())
+        ):
             st.info('本次计算没有可显示的数据。')
 
         try:
@@ -4092,19 +5334,31 @@ if file_compare and file_rawlist and file_q3 and file_map:
                 file_market_price,
                 quarter_label,
                 market_plant_code,
+                special=special_df,
+                bb2_special=bb2_special,
+                raw_usage_special=raw_usage_special,
+                spec_map_special=spec_map_special,
+                special_market_category_map=special_market_category_map,
+                special_factor_map=special_factor_map,
+                custom_category_outputs=custom_category_outputs,
+                byproduct_factor_map_override=effective_byproduct_factor_map,
             )
             has_any = (
                 (not display_legs.empty)
                 or (not display_breast.empty)
                 or (not display_other.empty)
+                or (not display_special.empty)
                 or (not bb2_all.empty)
                 or (not bb2_legs.empty)
                 or (not bb2_breast.empty)
                 or (not bb2_other.empty)
+                or (not bb2_special.empty)
                 or (not labor_df.empty)
                 or (not raw_usage_legs.empty)
                 or (not raw_usage_breast.empty)
                 or (not raw_usage_other.empty)
+                or (not raw_usage_special.empty)
+                or any(not payload.get('tsc', pd.DataFrame()).empty for payload in custom_category_outputs.values())
             )
             if has_any:
                 st.session_state['download_data'] = data
@@ -4121,3 +5375,15 @@ if 'download_data' in st.session_state:
         file_name=st.session_state.get('download_name', '系统成本.xlsx'),
         mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
+
+if file_compare and file_rawlist and file_q3 and file_map:
+    notices = st.session_state.get('cost_calculation_notices', [])
+    for kind, message in (
+        ('副产品计价缺失', '以下副产品缺少有效分类或系数，相关成本及影响留空，请补充后重新计算。'),
+        ('静默使用1.0', '以下负数量副产品未识别到系数，本次按1.0计算，可正常导出。'),
+        ('副产品分解不可用', '以下物料的副产品结构不足，分项影响留空；实际成本和总差异仍保留。'),
+    ):
+        rows = [row for row in notices if row.get('类型') == kind]
+        if rows:
+            st.warning(message)
+            st.dataframe(pd.DataFrame(rows).drop_duplicates(), use_container_width=True)

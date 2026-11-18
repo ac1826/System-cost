@@ -7,6 +7,7 @@
 !requirements.txt
 !app.py
 !app_*.py
+!period_support.py
 !tests/
 !tests/*.py
 !scripts/

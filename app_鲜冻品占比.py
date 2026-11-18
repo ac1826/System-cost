@@ -506,7 +506,9 @@ def _is_actual_price_row_type(row_or_text) -> bool:
 
 def _is_current_actual_price_row_type(row_or_text) -> bool:
     text = _row_type_text(row_or_text)
-    return any(token in text for token in ("月实际单价", "月实际价格", "本月实际单价", "本月实际价格"))
+    return any(token in text for token in ("月实际单价", "月实际价格", "本月实际单价", "本月实际价格")) or bool(
+        re.search(r"Q[1-4]实际(?:单价|价格)", text, re.I)
+    )
 
 
 def _actual_price_row_score(row):
@@ -668,6 +670,10 @@ def match_impact_row(rows_by_type: dict, prefer_scope: str = ""):
 
 def select_material_rows(md: dict, qd: dict, quarter_label: str):
     mrow = first_match_any(md, ("月实际单价", "月实际价格", "本月实际单价", "本月实际价格"), ("Q", "25"))
+    if mrow is None:
+        mrow = next((first_match(md, key) for key in md
+                     if re.search(r"Q[1-4]实际(?:单价|价格)", key, re.I)
+                     and str(quarter_label or "").upper() not in key.upper()), None)
     qrow = _select_baseline_actual_row([qd, md], quarter_label)
     diff = first_match(md, "差异", "")
     return mrow, qrow, diff
@@ -675,6 +681,10 @@ def select_material_rows(md: dict, qd: dict, quarter_label: str):
 
 def select_actual_rows(md: dict, qd: dict, quarter_label: str):
     current = first_match_any(md, ("月实际单价", "月实际价格", "本月实际单价", "本月实际价格"), ("Q", "25"))
+    if current is None:
+        current = next((first_match(md, key) for key in md
+                        if re.search(r"Q[1-4]实际(?:单价|价格)", key, re.I)
+                        and str(quarter_label or "").upper() not in key.upper()), None)
     if current is None:
         current = first_match_any(md, ("实际单价", "实际价格"), ("Q", "25"))
     if current is None:
@@ -1025,7 +1035,9 @@ def _validate_part_material_coverage(records, quarter_label, kind):
                 missing_month.append(mat)
             if missing_q_flag:
                 missing_q.append(mat)
-            if missing_month_flag or missing_q_flag:
+            # 基期没有展开明细并不抹掉当期有效的 TSC 成本影响；
+            # 只在当期产量无法由当期展开明细核对时排除物料。
+            if missing_month_flag:
                 excluded_mats.add(mat)
 
         if excluded_mats:
@@ -1953,15 +1965,14 @@ def _extract_market_context_map_uncached(source, kind: str):
             mat = current_mat
         else:
             mat = resolved_mat or current_mat or anchor_mat
-        is_full_wing_group = str(kind).strip() == "其他-全翅" and mat == "全翅分割"
-        if not _looks_like_semifinished_code(mat) and not is_full_wing_group:
+        # 全翅分割已从当前模型停用，不能进入行情、影响或产品族计算。
+        if mat == "全翅分割":
+            continue
+        if not _looks_like_semifinished_code(mat):
             continue
 
         product_family = source_info.get("产品族") or (_norm_text(ws_formula.cell(anchor_row, prod_col).value) if prod_col else "")
         spec_name = source_info.get("使用半成品规格") or (_norm_text(ws_formula.cell(anchor_row, spec_col).value) if spec_col else "")
-        if is_full_wing_group:
-            product_family = "全翅分割"
-            spec_name = "全翅分割（组级汇总）"
         current_pre = to_num(ws.cell(current_row, pre_col).value) if current_row and pre_col else None
         current_util = to_num(ws.cell(current_row, util_col).value) if current_row and util_col else None
         current_loss = to_num(ws.cell(current_row, loss_col).value) if current_row and loss_col else None
@@ -2136,15 +2147,13 @@ def _extract_total_impact_rows_uncached(source, kind: str):
             mat = current_mat
         else:
             mat = resolved_mat or current_mat or anchor_mat
-        is_full_wing_group = str(kind).strip() == "其他-全翅" and mat == "全翅分割"
-        if not _looks_like_semifinished_code(mat) and not is_full_wing_group:
+        if mat == "全翅分割":
+            continue
+        if not _looks_like_semifinished_code(mat):
             continue
 
         product_family = source_info.get("产品族") or (_norm_text(ws_formula.cell(anchor_row, prod_col).value) if prod_col else "")
         spec_name = source_info.get("使用半成品规格") or (_norm_text(ws_formula.cell(anchor_row, spec_col).value) if spec_col else "")
-        if is_full_wing_group:
-            product_family = "全翅分割"
-            spec_name = "全翅分割（组级汇总）"
         qty_value = to_num(ws.cell(current_row, qty_col).value) if current_row and qty_col else None
         if qty_value is None and anchor_row and qty_col:
             qty_value = to_num(ws.cell(anchor_row, qty_col).value)
@@ -2158,7 +2167,7 @@ def _extract_total_impact_rows_uncached(source, kind: str):
             "综合单价": None,
             "半成品入库量": qty_value,
             "raw_share": {},
-            "组级记录": is_full_wing_group,
+            "组级记录": False,
         }
         for key, col in metric_cols.items():
             row[key] = to_num(ws.cell(row_idx, col).value) if col else None
@@ -2451,6 +2460,13 @@ def _resolve_market_impact_value(market_payload: dict | None, month_qty=None, q_
     return to_num(market_payload.get("market_total_impact")) or 0.0
 
 
+def _merge_special_market_impact_maps(source_map, fallback_map):
+    # Uploaded special-market results are authoritative, including explicit zero.
+    result = dict(fallback_map or {})
+    result.update(source_map or {})
+    return result
+
+
 def _calc_market_gap(kind: str, price_impact, market_map: dict, mat, month_qty, q_qty, impact_row):
     price_gap = to_num(price_impact) or 0.0
     if impact_row is not None and impact_row.get("新增无基期"):
@@ -2467,8 +2483,16 @@ def _calc_market_gap(kind: str, price_impact, market_map: dict, mat, month_qty, 
         if total_impact is not None:
             return total_impact
         return _resolve_market_impact_value(market_payload, month_qty, q_qty)
+    market_payload = (market_map or {}).get(mat) or {}
+    if month_qty > 0 and any(
+        to_num(market_payload.get(key)) is not None
+        for key in ("market_unit_impact", "market_total_impact")
+    ):
+        # 当期成本分项为零仍可能存在可核对的行情差异；基期没有展开明细
+        # 也不应抹掉该行情。明确标记“新增无基期”的记录已在上方归零。
+        return _resolve_market_impact_value(market_payload, month_qty, q_qty)
     if q_qty > 0 and not _is_zero_market_suppressed_impact_row(impact_row):
-        return _resolve_market_impact_value((market_map or {}).get(mat), month_qty, q_qty)
+        return _resolve_market_impact_value(market_payload, month_qty, q_qty)
     return 0.0
 
 
@@ -2656,7 +2680,7 @@ def _rename_q_avg_qty_column(df, quarter_label, baseline_label=None):
     out = df.copy()
     source_col = f"{quarter_label}月均产量"
     target_label = baseline_label or quarter_label
-    target_col = f"{target_label}评价产量"
+    target_col = f"{target_label}平均产量"
     if source_col != target_col and source_col in out.columns and target_col not in out.columns:
         out = out.rename(columns={source_col: target_col})
     return out
@@ -2694,7 +2718,7 @@ def present_s1(df, month_label, quarter_label, baseline_label=None):
         return out
     out = out.copy().astype(object)
     market_col = "行情差异" if "行情差异" in out.columns else "行情影响"
-    q_qty_col = f"{baseline_label or quarter_label}评价产量"
+    q_qty_col = f"{baseline_label or quarter_label}平均产量"
     val_cols = [
         "原料采购单价影响",
         market_col,
@@ -4351,6 +4375,145 @@ class _FreshComparisonView:
             raise ValueError(f"鲜冻品结果键重复：{sheet} / {key} / {metric}")
         return values[0]
 
+    def lookup_factory_metric(self, sheet, key, column_index):
+        """Resolve old factory VLOOKUP columns against the current keyed summary."""
+        if sheet not in self.tables or sheet == "特殊":
+            return None
+        metrics = ['原料采购单价影响', '行情差异', '扣除行情后采购绩效',
+                   '修形利用率影响', '损耗率影响', '修形人工成本影响', '综合影响']
+        if not 2 <= column_index <= len(metrics) + 1:
+            raise ValueError('VLOOKUP 列索引越界')
+        matches = [item for item in self.tables[sheet]
+                   if str(item['工厂']).casefold() == str(key).casefold()]
+        if not matches:
+            audit_name = sheet + '核对'
+            if audit_name in self.workbook and key in PLANT_CODE_MAP.values():
+                audit = self.workbook[audit_name]
+                headers = [cell.value for cell in audit[3]]
+                if '工厂' in headers and '是否纳入综合影响' in headers:
+                    included = any(
+                        str(row[headers.index('工厂')]).casefold() == str(key).casefold()
+                        and row[headers.index('是否纳入综合影响')] == '是'
+                        for row in audit.iter_rows(min_row=4, values_only=True)
+                        if row[headers.index('工厂')] is not None
+                    )
+                    if not included:
+                        return 0.0
+            raise ValueError(f'鲜冻品结果找不到工厂：{sheet} / {key}')
+        if len(matches) != 1:
+            raise ValueError(f'鲜冻品结果工厂重复：{sheet} / {key}')
+        metric = metrics[column_index - 2]
+        value = matches[0].get(metric, matches[0].get('行情影响') if metric == '行情差异' else None)
+        if value is None or (isinstance(value, str) and value.startswith('#')):
+            raise ValueError(f'鲜冻品结果缺少有效指标：{sheet} / {key} / {metric}')
+        return value
+
+    def sum_special_factory_metric(self, plant, column_index):
+        """SUMIFS over the current special audit, using its factory and inclusion rule."""
+        if '特殊核对' not in self.workbook:
+            return None
+        metrics = ['原料采购单价影响', '行情差异', '扣除行情后采购绩效',
+                   '修形利用率影响', '损耗率影响', '修形人工成本影响', '综合影响']
+        offset = column_index - 45
+        if not 0 <= offset < len(metrics):
+            return None
+        audit = self.workbook['特殊核对']
+        headers = [cell.value for cell in audit[3]]
+        required = {'工厂', '是否纳入综合影响', metrics[offset]}
+        if not required.issubset(headers):
+            raise ValueError(f'特殊核对缺少回填字段：{sorted(required - set(headers))}')
+        total = 0.0
+        for values in audit.iter_rows(min_row=4, values_only=True):
+            item = dict(zip(headers, values))
+            if str(item['工厂']).casefold() != str(plant).casefold():
+                continue
+            if item['是否纳入综合影响'] != '是':
+                continue
+            value = to_num(item[metrics[offset]])
+            if value is None:
+                raise ValueError(f'特殊核对有效物料缺少数值：{plant} / {item.get("修行后原料")} / {metrics[offset]}')
+            total += value
+        return total
+
+
+def _special_summary_metric_for_label(view, label, metric):
+    label = str(label or "").strip()
+    family_terms = {
+        "无抗": ("可溯源", "无抗"),
+        "可溯源": ("可溯源", "无抗"),
+        "东方甄选": ("东方甄选",),
+        "德克士": ("德克士",),
+    }.get(label)
+    if family_terms is None:
+        return None
+    rows = [row for row in view.tables.get("特殊", [])
+            if any(term in str(row.get("产品族") or "") for term in family_terms)]
+    values = [to_num(row.get(metric)) for row in rows]
+    values = [value for value in values if value is not None]
+    if not values:
+        raise ValueError(f"特殊汇总分类找不到有效结果：{label} / {metric}")
+    return sum(values)
+
+
+def _external_comparison_reference(comparison, target_books, fresh=None):
+    """Load cached AQ:AR row keys from the comparison workbook's source link."""
+    from openpyxl import Workbook
+    from openpyxl.utils.cell import coordinate_from_string
+
+    for index, link in enumerate(comparison._external_links, 1):
+        if str(index) not in target_books:
+            continue
+        external = link.externalBook
+        if external is None or external.sheetNames is None or external.sheetDataSet is None:
+            continue
+        sheet_names = external.sheetNames.sheetName
+        cached = Workbook()
+        cached.remove(cached.active)
+        for name in sheet_names:
+            if name in ("腿肉", "胸肉", "其他", "特殊"):
+                cached.create_sheet(name)
+        for sheet_data in external.sheetDataSet.sheetData:
+            if not 0 <= sheet_data.sheetId < len(sheet_names):
+                continue
+            name = sheet_names[sheet_data.sheetId]
+            if name not in cached.sheetnames:
+                continue
+            ws = cached[name]
+            for row in sheet_data.row:
+                row_values = {item.r: item for item in row.cell}
+                for item in row.cell:
+                    col, _ = coordinate_from_string(item.r)
+                    if col in ("AQ", "AR"):
+                        ws[item.r] = "#N/A" if item.t == "e" else item.v
+                # Some Excel links cache the plant but omit the product-family key.
+                # Recover that identity only when all four unchanged cost impacts
+                # match one current audit record. Cached amounts are never exported.
+                if (name == '特殊' and fresh is not None and '特殊核对' in fresh
+                        and ws.cell(row.r, 43).value in PLANT_CODE_MAP.values()
+                        and ws.cell(row.r, 44).value is None):
+                    audit = fresh['特殊核对']
+                    headers = [cell.value for cell in audit[3]]
+                    fingerprints = [('AS', '原料采购单价影响'), ('AV', '修形利用率影响'),
+                                    ('AW', '损耗率影响'), ('AX', '修形人工成本影响')]
+                    expected = {metric: to_num(row_values[f'{col}{row.r}'].v)
+                                for col, metric in fingerprints if f'{col}{row.r}' in row_values}
+                    if len(expected) == len(fingerprints) and all(v is not None for v in expected.values()):
+                        matches = []
+                        for values in audit.iter_rows(min_row=4, values_only=True):
+                            item = dict(zip(headers, values))
+                            if item.get('工厂') != ws.cell(row.r, 43).value:
+                                continue
+                            if all(to_num(item.get(metric)) is not None
+                                   and math.isclose(to_num(item[metric]), value, rel_tol=1e-10, abs_tol=1e-9)
+                                   for metric, value in expected.items()):
+                                matches.append(item.get('产品族'))
+                        if len(matches) == 1 and matches[0]:
+                            ws.cell(row.r, 44).value = matches[0]
+        if all(name in cached.sheetnames for name in ("腿肉", "胸肉", "其他", "特殊")):
+            return cached
+        cached.close()
+    return None
+
 
 def _eval_external_formula(formula, fresh_wb, reference_wb=None, target_books=None):
     """Evaluate the supported external formulas; reject missing/error results."""
@@ -4433,6 +4596,9 @@ def _eval_external_formula(formula, fresh_wb, reference_wb=None, target_books=No
                 a,b,c,d = table.bounds
                 if not 1 <= col <= c-a+1:
                     raise ValueError('VLOOKUP 列索引越界')
+                if (isinstance(view, _FreshComparisonView) and table.sheet in view.tables
+                        and table.sheet != '特殊' and a == 43):
+                    return view.lookup_factory_metric(table.sheet, scalar(key), int(col))
                 for row in range(b,d+1):
                     candidate = view.value(table.sheet, f'{get_column_letter(a)}{row}')
                     if str(candidate).casefold() == str(scalar(key)).casefold():
@@ -4446,6 +4612,11 @@ def _eval_external_formula(formula, fresh_wb, reference_wb=None, target_books=No
                 e,f,g,h = criteria.bounds
                 if (c-a,d-b) != (g-e,h-f):
                     raise ValueError('SUMIFS 范围大小不一致')
+                if (isinstance(view, _FreshComparisonView) and amounts.sheet == criteria.sheet == '特殊'
+                        and a == c and e == g == 43 and b == f and d == h):
+                    result = view.sum_special_factory_metric(scalar(key), a)
+                    if result is not None:
+                        return result
                 total = 0.0
                 for dy in range(d-b+1):
                     for dx in range(c-a+1):
@@ -4572,13 +4743,21 @@ def _materialize_factory_comparison(source, fresh_bytes, period, reference_sourc
     comparison = load_workbook(io.BytesIO(source_bytes), keep_links=True, data_only=False)
     fresh = load_workbook(io.BytesIO(fresh_bytes), keep_links=False, data_only=True)
     reference = load_workbook(io.BytesIO(_source_bytes(reference_source)), keep_links=False, data_only=True) if reference_source is not None else None
+    cached_reference = None
     try:
         if '汇总' not in comparison:
             raise ValueError('各厂原料比较表中未找到“汇总”工作表。')
         books = {str(i) for i, link in enumerate(comparison._external_links, 1)
                  if '鲜冻品占比' in unquote(link.file_link.Target)}
-        view = _FreshComparisonView(fresh, reference)
+        cached_reference = _external_comparison_reference(comparison, books, fresh)
+        view = _FreshComparisonView(fresh, cached_reference or reference)
         replacements = {}
+        special_summary_metrics = {
+            4: "修形利用率影响",
+            5: "损耗率影响",
+            6: "修形人工成本影响",
+            8: "扣除行情后采购绩效",
+        }
         for row in comparison['汇总']:
             for cell in row:
                 if cell.data_type != 'f' or not isinstance(cell.value, str):
@@ -4589,7 +4768,16 @@ def _materialize_factory_comparison(source, fresh_bytes, period, reference_sourc
                 if not identifiers.intersection(books | named):
                     continue
                 try:
-                    replacements[cell.coordinate] = _eval_external_formula(cell.value, view, target_books=books | named)
+                    special_label = comparison['汇总'].cell(cell.row, 3).value
+                    special_metric = special_summary_metrics.get(cell.column)
+                    special_value = (
+                        _special_summary_metric_for_label(view, special_label, special_metric)
+                        if cell.row >= 60 and special_metric else None
+                    )
+                    replacements[cell.coordinate] = (
+                        special_value if special_value is not None
+                        else _eval_external_formula(cell.value, view, target_books=books | named)
+                    )
                 except Exception as exc:
                     raise ValueError(f'{period} 汇总!{cell.coordinate} 回填失败：{exc}') from exc
         if not replacements:
@@ -4649,6 +4837,8 @@ def _materialize_factory_comparison(source, fresh_bytes, period, reference_sourc
     finally:
         comparison.close()
         fresh.close()
+        if cached_reference is not None:
+            cached_reference.close()
         if reference is not None:
             reference.close()
 
@@ -5739,7 +5929,7 @@ if SKIP_STREAMLIT_UI:
     market_price_file = None
     factory_material_file = None
 else:
-    month_files = st.file_uploader("上传 x月系统成本文件", type=["xlsx"], accept_multiple_files=True)
+    month_files = st.file_uploader("上传当期系统成本文件（月度或季度）", type=["xlsx"], accept_multiple_files=True)
     q_files = st.file_uploader("上传 Qx系统成本文件", type=["xlsx"], accept_multiple_files=True)
     material_spec_file = st.file_uploader("上传原料规格文件", type=["xlsx"], accept_multiple_files=False)
     factory_material_files = st.file_uploader("上传各厂原料比较表（多月时每月一份）", type=["xlsx"], accept_multiple_files=True)
@@ -5964,6 +6154,16 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
                 )
 
                 _merge_full_wing_record(other_records[-1], mf, qf, mx, qx)
+                # 仅排除全翅分割组级记录，保留专用表中普通翅类物料的原有取值。
+                record = other_records[-1]
+                for key in ("source_month_tsc_rows", "month_tsc_rows", "q_tsc_rows",
+                            "month_part_rows", "q_part_rows"):
+                    record[key] = [row for row in record[key]
+                                   if norm_code(row.get("修行后原料")) != "全翅分割"]
+                for key in ("month_total_impact_map", "product_family_map", "code_to_spec"):
+                    record[key].pop("全翅分割", None)
+                if record.get("allowed_mats") is not None:
+                    record["allowed_mats"].discard("全翅分割")
 
             if m_special_tsc is not None and m_special_part is not None:
                 m_rows_raw, m_map_code = parse_tsc(m_special_tsc)
@@ -5980,7 +6180,8 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
                     special_month_parts,
                     material_spec_profile,
                 )
-                special_market_map.update(
+                special_market_map = _merge_special_market_impact_maps(
+                    special_market_map,
                     _build_override_market_impact_map(
                         "特殊",
                         m_rows,
@@ -6160,6 +6361,13 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
         )
         out_name = f"鲜冻品占比-{period}.xlsx"
         out_bytes = out.getvalue()
+        st.download_button(
+            "下载鲜冻品占比结果",
+            data=out_bytes,
+            file_name=out_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
         comparison_out_bytes, comparison_replaced_count = _materialize_factory_comparison(
             factory_material_file,
             out_bytes,
@@ -6168,13 +6376,6 @@ def calculate_period(month_files, q_files, material_spec_file, factory_material_
         )
         comparison_out_name = f"各厂原料比较表{period}VSQ4-回填.xlsx"
 
-        st.download_button(
-            "下载鲜冻品占比结果",
-            data=out_bytes,
-            file_name=out_name,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
         st.download_button(
             "下载各厂原料比较表（汇总已回填）",
             data=comparison_out_bytes,
